@@ -16,6 +16,7 @@ libc = "0.2"
 png = "0.18"
 serde = { version = "1", features = ["derive"] }
 smithay-client-toolkit = "0.21"
+toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wayland-client = "0.31"
