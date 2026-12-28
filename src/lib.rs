@@ -5,10 +5,12 @@
 //! overlay and Wayland screencopy capture; FileChooser (`FR-PORTAL-004..006`)
 //! with iced xdg-shell dialogs and persistent state (`FR-PORTAL-011`); Access
 //! confirmation dialogs (`FR-PORTAL-009`); read-only appearance Settings
-//! (`FR-PORTAL-008`), OpenURI handler launch (`FR-PORTAL-007`) and desktop
-//! Notification forwarding (`FR-PORTAL-015`).
+//! (`FR-PORTAL-008`), OpenURI handler launch (`FR-PORTAL-007`, plus a minimal
+//! AppChooser compatibility backend for current xdg-desktop-portal routing)
+//! and desktop Notification forwarding (`FR-PORTAL-015`).
 
 pub mod access;
+pub mod app_chooser;
 pub mod capture;
 pub mod choices;
 pub mod config;

@@ -1,8 +1,9 @@
 //! D-Bus portal backend service (`SPEC-PORTAL-001` FR-PORTAL-001/002/007/008/013/015).
 //!
 //! Owns `org.freedesktop.impl.portal.desktop.foxycat` and serves the
-//! FileChooser, Access, Screenshot, Settings, OpenURI and Notification backend
-//! interfaces at `/org/freedesktop/portal/desktop`. Interactive requests
+//! FileChooser, Access, Screenshot, Settings, OpenURI, Notification and
+//! minimal AppChooser compatibility backend interfaces at
+//! `/org/freedesktop/portal/desktop`. Interactive requests
 //! register a Request object at the frontend-provided handle path and complete
 //! asynchronously.
 
@@ -16,6 +17,7 @@ use zbus::object_server::ObjectServer;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, interface};
 
+use crate::app_chooser::AppChooserPortal;
 use crate::dialog_portal::{AccessPortal, FileChooserPortal};
 use crate::dialog_service::DialogCoordinator;
 use crate::notification::NotificationPortal;
@@ -304,6 +306,8 @@ pub async fn run_session_service() -> Result<(), String> {
         .map_err(|error| format!("failed to export Settings portal object: {error}"))?
         .serve_at(OBJECT_PATH, OpenUriPortal)
         .map_err(|error| format!("failed to export OpenURI portal object: {error}"))?
+        .serve_at(OBJECT_PATH, AppChooserPortal)
+        .map_err(|error| format!("failed to export AppChooser portal object: {error}"))?
         .serve_at(OBJECT_PATH, NotificationPortal::new())
         .map_err(|error| format!("failed to export Notification portal object: {error}"))?
         .build()

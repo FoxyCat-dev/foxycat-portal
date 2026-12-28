@@ -1,0 +1,14 @@
+[Unit]
+Description=FoxyCat desktop portal backend
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.impl.portal.desktop.foxycat
+ExecStart=/usr/libexec/foxycat-portal
+Slice=session.slice
+Restart=no
+
+[Install]
+WantedBy=graphical-session.target
