@@ -1,0 +1,73 @@
+# foxycat-portal
+
+FoxyCat's own `xdg-desktop-portal` backend implementing `SPEC-PORTAL-001` with FoxyCat UI/theme integration and lightweight permissive dependencies (no Qt/GTK).
+
+## Current status
+
+Current milestone: **Screenshot backend (`FR-PORTAL-013`, `FR-PORTAL-014`)**, with baseline config/localization support (`FR-PORTAL-010`, `FR-PORTAL-011`) and D-Bus service foundations (`FR-PORTAL-001/002/012`).
+
+Implemented:
+
+- **D-Bus service (`FR-PORTAL-001/002/012`):** owns `org.freedesktop.impl.portal.desktop.foxycat` and exports `org.freedesktop.impl.portal.Screenshot` at `/org/freedesktop/portal/desktop`. Handles requests asynchronously (concurrent D-Bus method tasks), validates handles and standard options (`handle_token`, `modal`, `interactive`, `target`, `permission_store_checked`), exports an `org.freedesktop.impl.portal.Request` object per request for `Close()`, returns portal response codes `0` success / `1` cancelled / `2` error, and exits cleanly when the session bus connection is lost. `AvailableTargets = 1 | 4` (Screen, Area) and `version = 3`.
+- **Screenshot overlay UI (`FR-PORTAL-003/013`):** an iced + `foxycat-ui` layer-shell daemon (`overlay` layer, keyboard interactivity `exclusive`, one surface per connected output, background runtime) with theme tokens, bundled FoxyCat icons, and en/ja localized labels. Offers **Select Area**, **Full Screen**, and **Cancel**; Escape and Cancel return response `1`; Select Area supports pointer drag clamped to the activated output; zero-size selection is cancelled. Overlay surfaces are closed and awaited before capture, and queued interaction requests resolve independently while D-Bus calls remain asynchronous.
+- **Wayland screencopy capture (`FR-PORTAL-013`):** captures the target output on a separate Wayland connection using `zwlr_screencopy_manager_v1`/`zwlr_screencopy_frame_v1` (matching the UI output by connector name or logical geometry), crops logical selection rectangles accounting for output scale and rotation/flip, converts ARGB8888 `wl_shm` pixels to RGBA, and encodes PNG. Capture/protocol/encode/save errors return response `2` with diagnostics and no partial files.
+- **Screenshot storage (`FR-PORTAL-014`):** saves PNGs to `[screenshot] save_directory` from `portal.toml` (absolute only), defaulting to `$XDG_PICTURES_DIR/Screenshots` then `$HOME/Pictures/Screenshots`; creates the directory, names files `Screenshot_YYYY-MM-DD_HH-MM-SS.png` (local time) with `_1`, `_2`, ... numeric collision suffixes, and writes via a temporary file + no-replace atomic rename so existing files are never overwritten. Returns the percent-encoded `file://` URI in the `uri` result.
+- **Configuration/localization (`FR-PORTAL-010/011`):** `portal.toml` loads through `foxycat-config` (`/etc/foxycat/portal.toml` then `$XDG_CONFIG_HOME/foxycat/portal.toml`) with `[file_chooser] show_hidden` and `[screenshot] save_directory`; invalid configurations fall back to defaults with diagnostics. Locale resolution follows `SPEC-DM-001` FR-DM-018 (`LC_ALL` > `LC_MESSAGES` > `LANG`, `ja_JP.UTF-8` → `ja`, `C`/`POSIX`/unsupported → English) with en/ja screenshot catalogs.
+- **Dependencies (`NFR-PORTAL-001`):** `foxycat-config`, `foxycat-theme`, and `foxycat-ui` are consumed via a pinned `foxycat-common` git revision (`FR-COMMON-023`). The UI is built with `foxycat-ui`'s `tiny-skia` software renderer feature so GPU-less systems work.
+
+Not yet in this milestone:
+
+- Remaining `SPEC-PORTAL-001` v1 interfaces: FileChooser (FR-PORTAL-004..006), OpenURI (FR-PORTAL-007), Settings (FR-PORTAL-008), Access (FR-PORTAL-009), Notification (FR-PORTAL-015), and state persistence.
+- Packaging/activation files (portal descriptor, `foxycat-portals.conf`, systemd user unit) and PickColor (currently replies with portal error response `2`).
+- Live pointer-drag verification on a physical seat; nested compositor overlay/cancel and capture/crop/storage checks are used in verification.
+
+## Configuration
+
+```toml
+# /etc/foxycat/portal.toml or ~/.config/foxycat/portal.toml
+[file_chooser]
+show_hidden = false
+
+[screenshot]
+# Optional absolute path. Defaults to $XDG_PICTURES_DIR/Screenshots,
+# falling back to $HOME/Pictures/Screenshots.
+# save_directory = "/home/alice/Pictures/Screenshots"
+```
+
+Invalid values (for example a relative `save_directory`) produce diagnostics and fall back to built-in defaults through `foxycat-config`.
+
+## Build and run
+
+Requires Rust (edition 2024) and Wayland/xkbcommon development libraries, e.g. on Arch:
+
+```sh
+sudo pacman --needed -S pkgconf wayland libxkbcommon
+cargo build
+```
+
+Run inside a FoxyCat Wayland session (normally via D-Bus activation/systemd user service once packaging is installed):
+
+```sh
+RUST_LOG=info cargo run
+```
+
+The service owns `org.freedesktop.impl.portal.desktop.foxycat` at `/org/freedesktop/portal/desktop`.
+
+## Verification
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Tests cover config defaults/validation/diagnostics, screenshot storage defaults and collision/atomic behavior, PNG encode/decode, crop/transform geometry (scale, rotation, flip, clamping), localization resolution/catalogs, option/handle validation, response codes/URI encoding, UI overlay state paths (Area drag/clamp/zero-size cancel, Full Screen, Escape/Cancel, primary fallback, per-output surface requests), and real D-Bus tests under a private `dbus-daemon --session` (service name/path/introspection/properties, error response without a Wayland display, concurrent requests, and clean exit on bus loss).
+
+Manual nested-compositor verification performed during development:
+
+- Started `foxycat-wm --winit` in a private `XDG_RUNTIME_DIR` with the portal launched as a child, requested `Screenshot` over D-Bus, confirmed overlay pixels on the nested output, issued `org.freedesktop.impl.portal.Request.Close`, confirmed response `1`, and confirmed the post-close frame matched the pre-overlay background (overlay created and removed).
+- Captured full and cropped frames through the portal's screencopy client against the nested compositor; verified 1280×700 full capture, 200×150 logical region crop, PNG save, and `Screenshot_...png` / `_1` / `_2` collision-safe filenames.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
