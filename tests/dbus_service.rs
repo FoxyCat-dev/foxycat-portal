@@ -22,6 +22,7 @@ const PATH: &str = "/org/freedesktop/portal/desktop";
 const SCREENSHOT_IFACE: &str = "org.freedesktop.impl.portal.Screenshot";
 const SETTINGS_IFACE: &str = "org.freedesktop.impl.portal.Settings";
 const OPEN_URI_IFACE: &str = "org.freedesktop.impl.portal.OpenURI";
+const APP_CHOOSER_IFACE: &str = "org.freedesktop.impl.portal.AppChooser";
 const FILE_CHOOSER_IFACE: &str = "org.freedesktop.impl.portal.FileChooser";
 const ACCESS_IFACE: &str = "org.freedesktop.impl.portal.Access";
 const NOTIFICATION_IFACE: &str = "org.freedesktop.impl.portal.Notification";
@@ -1182,6 +1183,130 @@ fn file_chooser_and_access_backends_validate_without_display() {
         );
 
         // Other interfaces remain functional.
+        let version = get_property(connection, SETTINGS_IFACE, "version").await;
+        assert_eq!(u32::try_from(&version).unwrap(), 1);
+    });
+}
+
+async fn call_app_chooser(
+    connection: &Connection,
+    handle: &str,
+    choices: Vec<String>,
+    options: HashMap<String, OwnedValue>,
+) -> zbus::Result<(u32, HashMap<String, OwnedValue>)> {
+    let path = ObjectPath::try_from(handle).expect("valid handle object path");
+    let reply = connection
+        .call_method(
+            Some(SERVICE),
+            PATH,
+            Some(APP_CHOOSER_IFACE),
+            "ChooseApplication",
+            &(path, "org.example.App", "", choices, options),
+        )
+        .await?;
+    Ok(reply
+        .body()
+        .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+        .expect("AppChooser response tuple"))
+}
+
+/// REQ: FR-PORTAL-002, FR-PORTAL-007 — the minimal AppChooser compatibility
+/// backend validates requests, selects the last-used/first offered handler,
+/// returns choice results without a display, and leaves the service healthy.
+#[test]
+fn app_chooser_backend_selects_offered_application_without_display() {
+    zbus::block_on(async {
+        let fixture = harness();
+        let connection = &fixture.connection;
+        let handle = "/org/freedesktop/portal/desktop/request/1_2/chooser";
+
+        let introspection = connection
+            .call_method(
+                Some(SERVICE),
+                PATH,
+                Some("org.freedesktop.DBus.Introspectable"),
+                "Introspect",
+                &(),
+            )
+            .await
+            .expect("Introspect reply")
+            .body()
+            .deserialize::<String>()
+            .unwrap();
+        assert!(
+            introspection.contains("<interface name=\"org.freedesktop.impl.portal.AppChooser\">")
+        );
+        assert!(introspection.contains("<method name=\"ChooseApplication\">"));
+        assert!(introspection.contains("<method name=\"UpdateChoices\">"));
+
+        let mut options = HashMap::new();
+        options.insert("last_choice".to_owned(), ov("firefox"));
+        options.insert("modal".to_owned(), ov(true));
+        options.insert("content_type".to_owned(), ov("x-scheme-handler/https"));
+        options.insert("uri".to_owned(), ov("https://example.org"));
+        options.insert("activation_token".to_owned(), ov("tok"));
+        let choices = vec!["chromium".to_owned(), "firefox".to_owned()];
+        let (response, results) = call_app_chooser(connection, handle, choices.clone(), options)
+            .await
+            .expect("ChooseApplication call");
+        assert_eq!(response, 0);
+        assert_eq!(<&str>::try_from(&results["choice"]).unwrap(), "firefox");
+        assert_eq!(
+            <&str>::try_from(&results["activation_token"]).unwrap(),
+            "tok"
+        );
+
+        let mut removed_last = HashMap::new();
+        removed_last.insert("last_choice".to_owned(), ov("removed"));
+        let (response, results) = call_app_chooser(connection, handle, choices, removed_last)
+            .await
+            .expect("ChooseApplication fallback call");
+        assert_eq!(response, 0);
+        assert_eq!(<&str>::try_from(&results["choice"]).unwrap(), "chromium");
+
+        let (response, results) = call_app_chooser(connection, handle, Vec::new(), HashMap::new())
+            .await
+            .expect("ChooseApplication empty call");
+        assert_eq!(response, 1);
+        assert!(results.is_empty());
+
+        let mut unknown = HashMap::new();
+        unknown.insert("bogus".to_owned(), ov(true));
+        assert_eq!(
+            call_app_chooser(connection, handle, vec!["firefox".to_owned()], unknown)
+                .await
+                .unwrap()
+                .0,
+            2
+        );
+        assert_eq!(
+            call_app_chooser(
+                connection,
+                "/not/the/portal/request/path",
+                vec!["firefox".to_owned()],
+                HashMap::new()
+            )
+            .await
+            .unwrap()
+            .0,
+            2
+        );
+
+        let reply = connection
+            .call_method(
+                Some(SERVICE),
+                PATH,
+                Some(APP_CHOOSER_IFACE),
+                "UpdateChoices",
+                &(
+                    ObjectPath::try_from(handle).unwrap(),
+                    vec!["gimp".to_owned()],
+                ),
+            )
+            .await
+            .expect("UpdateChoices call");
+        assert!(reply.body().is_empty());
+
         let version = get_property(connection, SETTINGS_IFACE, "version").await;
         assert_eq!(u32::try_from(&version).unwrap(), 1);
     });
