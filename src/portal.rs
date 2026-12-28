@@ -1,9 +1,10 @@
 //! D-Bus portal backend service (`SPEC-PORTAL-001` FR-PORTAL-001/002/007/008/013/015).
 //!
 //! Owns `org.freedesktop.impl.portal.desktop.foxycat` and serves the
-//! Screenshot, Settings, OpenURI and Notification backend interfaces at
-//! `/org/freedesktop/portal/desktop`. Screenshot requests register a Request
-//! object at the frontend-provided handle path and complete asynchronously.
+//! FileChooser, Access, Screenshot, Settings, OpenURI and Notification backend
+//! interfaces at `/org/freedesktop/portal/desktop`. Interactive requests
+//! register a Request object at the frontend-provided handle path and complete
+//! asynchronously.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,10 +16,13 @@ use zbus::object_server::ObjectServer;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, interface};
 
+use crate::dialog_portal::{AccessPortal, FileChooserPortal};
+use crate::dialog_service::DialogCoordinator;
 use crate::notification::NotificationPortal;
 use crate::open_uri::OpenUriPortal;
 use crate::service::{Outcome, ServiceShared};
 use crate::settings::SettingsPortal;
+use crate::state::StateStore;
 
 pub const SERVICE_NAME: &str = "org.freedesktop.impl.portal.desktop.foxycat";
 pub const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -273,11 +277,27 @@ impl ScreenshotPortal {
 /// the service).
 pub async fn run_session_service() -> Result<(), String> {
     let config = crate::config::load_portal_config();
-    let shared = Arc::new(ServiceShared::new(config));
+    let shared = Arc::new(ServiceShared::new(config.clone()));
+    let state_store = Arc::new(StateStore::from_env());
+    let dialog_coordinator = DialogCoordinator::new(config, state_store);
     let connection = Builder::session()
         .map_err(|error| format!("failed to open session bus builder: {error}"))?
         .name(SERVICE_NAME)
         .map_err(|error| format!("invalid D-Bus service name: {error}"))?
+        .serve_at(
+            OBJECT_PATH,
+            FileChooserPortal {
+                coordinator: Arc::clone(&dialog_coordinator),
+            },
+        )
+        .map_err(|error| format!("failed to export FileChooser portal object: {error}"))?
+        .serve_at(
+            OBJECT_PATH,
+            AccessPortal {
+                coordinator: Arc::clone(&dialog_coordinator),
+            },
+        )
+        .map_err(|error| format!("failed to export Access portal object: {error}"))?
         .serve_at(OBJECT_PATH, ScreenshotPortal { shared })
         .map_err(|error| format!("failed to export Screenshot portal object: {error}"))?
         .serve_at(OBJECT_PATH, SettingsPortal)

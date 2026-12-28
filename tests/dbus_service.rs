@@ -22,6 +22,8 @@ const PATH: &str = "/org/freedesktop/portal/desktop";
 const SCREENSHOT_IFACE: &str = "org.freedesktop.impl.portal.Screenshot";
 const SETTINGS_IFACE: &str = "org.freedesktop.impl.portal.Settings";
 const OPEN_URI_IFACE: &str = "org.freedesktop.impl.portal.OpenURI";
+const FILE_CHOOSER_IFACE: &str = "org.freedesktop.impl.portal.FileChooser";
+const ACCESS_IFACE: &str = "org.freedesktop.impl.portal.Access";
 const NOTIFICATION_IFACE: &str = "org.freedesktop.impl.portal.Notification";
 const DESKTOP_NOTIFICATIONS_SERVICE: &str = "org.freedesktop.Notifications";
 const DESKTOP_NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
@@ -969,5 +971,218 @@ fn notification_backend_forwards_replaces_and_removes_notifications() {
         call_remove_notification(connection, "org.example.Fail", "notification-fail")
             .await
             .expect("failed add left no mapping");
+    });
+}
+
+async fn call_file_chooser(
+    connection: &Connection,
+    method: &str,
+    handle: &str,
+    title: &str,
+    options: HashMap<String, OwnedValue>,
+) -> zbus::Result<(u32, HashMap<String, OwnedValue>)> {
+    let path = ObjectPath::try_from(handle).expect("valid handle object path");
+    let reply = connection
+        .call_method(
+            Some(SERVICE),
+            PATH,
+            Some(FILE_CHOOSER_IFACE),
+            method,
+            &(path, "org.example.App", "", title, options),
+        )
+        .await?;
+    Ok(reply
+        .body()
+        .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+        .expect("FileChooser response tuple"))
+}
+
+async fn call_access(
+    connection: &Connection,
+    handle: &str,
+    title: &str,
+    subtitle: &str,
+    body: &str,
+    options: HashMap<String, OwnedValue>,
+) -> zbus::Result<(u32, HashMap<String, OwnedValue>)> {
+    let path = ObjectPath::try_from(handle).expect("valid handle object path");
+    let reply = connection
+        .call_method(
+            Some(SERVICE),
+            PATH,
+            Some(ACCESS_IFACE),
+            "AccessDialog",
+            &(path, "org.example.App", "", title, subtitle, body, options),
+        )
+        .await?;
+    Ok(reply
+        .body()
+        .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+        .expect("Access response tuple"))
+}
+
+/// REQ: FR-PORTAL-002, FR-PORTAL-003, FR-PORTAL-004, FR-PORTAL-009,
+/// FR-PORTAL-012 — FileChooser and Access interfaces expose the installed
+/// backend signatures, validate inputs, return portal error response 2 when
+/// no Wayland display is available, and leave the service responsive.
+#[test]
+fn file_chooser_and_access_backends_validate_without_display() {
+    zbus::block_on(async {
+        let fixture = harness();
+        let connection = &fixture.connection;
+
+        let introspection = connection
+            .call_method(
+                Some(SERVICE),
+                PATH,
+                Some("org.freedesktop.DBus.Introspectable"),
+                "Introspect",
+                &(),
+            )
+            .await
+            .expect("Introspect reply")
+            .body()
+            .deserialize::<String>()
+            .unwrap();
+        assert!(
+            introspection.contains("<interface name=\"org.freedesktop.impl.portal.FileChooser\">")
+        );
+        assert!(introspection.contains("<method name=\"OpenFile\">"));
+        assert!(introspection.contains("<method name=\"SaveFile\">"));
+        assert!(introspection.contains("<interface name=\"org.freedesktop.impl.portal.Access\">"));
+        assert!(introspection.contains("<method name=\"AccessDialog\">"));
+        assert!(introspection.contains("<arg name=\"subtitle\" type=\"s\" direction=\"in\"/>"));
+        assert!(introspection.contains("<arg name=\"options\" type=\"a{sv}\" direction=\"in\"/>"));
+        assert!(introspection.contains("<arg name=\"response\" type=\"u\" direction=\"out\"/>"));
+
+        let base_handle = "/org/freedesktop/portal/desktop/request/1_2/chooser";
+        let mut open_options = HashMap::new();
+        open_options.insert("handle_token".to_owned(), ov("chooser"));
+        open_options.insert("multiple".to_owned(), ov(true));
+        open_options.insert("modal".to_owned(), ov(true));
+        let (response, results) =
+            call_file_chooser(connection, "OpenFile", base_handle, "Open", open_options)
+                .await
+                .expect("OpenFile call");
+        assert_eq!(response, 2, "no display must produce portal error");
+        assert!(results.is_empty());
+
+        let mut save_options = HashMap::new();
+        save_options.insert("current_name".to_owned(), ov("report.txt"));
+        let (response, results) =
+            call_file_chooser(connection, "SaveFile", base_handle, "Save", save_options)
+                .await
+                .expect("SaveFile call");
+        assert_eq!(response, 2);
+        assert!(results.is_empty());
+
+        // Bad handle, unknown option, malformed core option and mode-specific
+        // option return response 2 without crashing.
+        let (response, _) = call_file_chooser(
+            connection,
+            "OpenFile",
+            "/not/the/portal/request/path",
+            "Open",
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response, 2);
+
+        let mut unknown = HashMap::new();
+        unknown.insert("unknown_option".to_owned(), ov(true));
+        assert_eq!(
+            call_file_chooser(connection, "OpenFile", base_handle, "Open", unknown)
+                .await
+                .unwrap()
+                .0,
+            2
+        );
+
+        let mut bad_modal = HashMap::new();
+        bad_modal.insert("modal".to_owned(), ov("yes"));
+        assert_eq!(
+            call_file_chooser(connection, "OpenFile", base_handle, "Open", bad_modal)
+                .await
+                .unwrap()
+                .0,
+            2
+        );
+
+        let mut save_multiple = HashMap::new();
+        save_multiple.insert("multiple".to_owned(), ov(true));
+        assert_eq!(
+            call_file_chooser(connection, "SaveFile", base_handle, "Save", save_multiple)
+                .await
+                .unwrap()
+                .0,
+            2
+        );
+
+        let access_handle = "/org/freedesktop/portal/desktop/request/1_2/access";
+        let (response, results) = call_access(
+            connection,
+            access_handle,
+            "Permission request",
+            "Subtitle",
+            "Long body",
+            HashMap::new(),
+        )
+        .await
+        .expect("AccessDialog call");
+        assert_eq!(response, 2, "no display must produce portal error");
+        assert!(results.is_empty());
+
+        let (response, _) = call_access(
+            connection,
+            "/not/the/portal/request/path",
+            "Title",
+            "",
+            "",
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response, 2);
+
+        let mut unknown_access = HashMap::new();
+        unknown_access.insert("bogus".to_owned(), ov(true));
+        assert_eq!(
+            call_access(connection, access_handle, "Title", "", "", unknown_access)
+                .await
+                .unwrap()
+                .0,
+            2
+        );
+
+        let mut bad_access_modal = HashMap::new();
+        bad_access_modal.insert("modal".to_owned(), ov("yes"));
+        assert_eq!(
+            call_access(connection, access_handle, "Title", "", "", bad_access_modal)
+                .await
+                .unwrap()
+                .0,
+            2
+        );
+
+        let huge_body = "x".repeat(70_000);
+        assert_eq!(
+            call_access(
+                connection,
+                access_handle,
+                "Title",
+                "",
+                &huge_body,
+                HashMap::new()
+            )
+            .await
+            .unwrap()
+            .0,
+            2
+        );
+
+        // Other interfaces remain functional.
+        let version = get_property(connection, SETTINGS_IFACE, "version").await;
+        assert_eq!(u32::try_from(&version).unwrap(), 1);
     });
 }
