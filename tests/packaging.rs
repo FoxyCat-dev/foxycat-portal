@@ -281,6 +281,47 @@ fn packaging_installs_and_routes_through_real_frontend() {
     fs::copy(env!("CARGO_BIN_EXE_foxycat-portal"), &installed_exec).unwrap();
     fs::set_permissions(&installed_exec, fs::Permissions::from_mode(0o755)).unwrap();
 
+    // Validate unit syntax offline with `systemd-analyze verify` when available.
+    // The host does not have /usr/libexec/foxycat-portal installed, so point a
+    // temporary copy's ExecStart at the DESTDIR executable; the exact unit's
+    // ExecStart is asserted above.
+    let has_systemd_analyze = Command::new("systemd-analyze")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok();
+    if has_systemd_analyze {
+        let verify_dir = temp.path().join("systemd-verify");
+        fs::create_dir_all(&verify_dir).unwrap();
+        let verify_unit = verify_dir.join("foxycat-portal.service");
+        let unit_text = fs::read_to_string(&installed_unit).unwrap();
+        let verify_text = unit_text
+            .lines()
+            .map(|line| {
+                if line.starts_with("ExecStart=") {
+                    format!("ExecStart={}", installed_exec.display())
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&verify_unit, verify_text).unwrap();
+        let verify = Command::new("systemd-analyze")
+            .args(["verify", "--user", "--man=no"])
+            .arg(&verify_unit)
+            .output()
+            .expect("run systemd-analyze verify");
+        assert!(
+            verify.status.success(),
+            "systemd-analyze verify rejected foxycat-portal.service:\n{}{}",
+            String::from_utf8_lossy(&verify.stdout),
+            String::from_utf8_lossy(&verify.stderr)
+        );
+    }
+
     let (bus_guard, address) = spawn_private_bus(temp.path());
     let _bus = bus_guard;
     let config_home = temp.path().join("config");
@@ -386,17 +427,35 @@ fn packaging_installs_and_routes_through_real_frontend() {
         log.contains("foxycat-portals.conf") && log.contains("for desktop 'foxycat'"),
         "frontend did not use foxycat-portals.conf:\n{log}"
     );
+    for backend in [
+        "FileChooser",
+        "Settings",
+        "Access",
+        "Notification",
+        "Screenshot",
+        "AppChooser",
+    ] {
+        let line = format!("Using foxycat.portal for org.freedesktop.impl.portal.{backend}");
+        assert!(
+            log.contains(&line),
+            "frontend did not route {backend} to foxycat backend:\n{log}"
+        );
+    }
+    for public in [
+        "FileChooser",
+        "OpenURI",
+        "Settings",
+        "Screenshot",
+        "Notification",
+    ] {
+        let line = format!("Providing portal org.freedesktop.portal.{public}");
+        assert!(
+            log.contains(&line),
+            "frontend did not export portal {public} through foxycat backend:\n{log}"
+        );
+    }
     assert!(
-        log.contains("Using foxycat.portal for org.freedesktop.impl.portal.Settings"),
-        "Settings not routed to foxycat backend:\n{log}"
-    );
-    assert!(
-        log.contains("Using foxycat.portal for org.freedesktop.impl.portal.AppChooser")
-            && log.contains("Providing portal org.freedesktop.portal.OpenURI"),
-        "OpenURI/AppChooser compatibility route missing:\n{log}"
-    );
-    assert!(
-        !log.contains("Choosing foxycat.portal") || !log.contains("deprecated UseIn key"),
+        !log.contains("Choosing foxycat.portal"),
         "foxycat routing fell back to deprecated UseIn instead of portals.conf:\n{log}"
     );
 }
