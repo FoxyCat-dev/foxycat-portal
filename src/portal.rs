@@ -1,9 +1,9 @@
-//! D-Bus Screenshot backend service (`SPEC-PORTAL-001` FR-PORTAL-001/002/013).
+//! D-Bus portal backend service (`SPEC-PORTAL-001` FR-PORTAL-001/002/007/008/013/015).
 //!
-//! Owns `org.freedesktop.impl.portal.desktop.foxycat` and serves
-//! `org.freedesktop.impl.portal.Screenshot` at
-//! `/org/freedesktop/portal/desktop`. Each Screenshot call registers a Request
-//! object at the frontend-provided handle path and completes asynchronously.
+//! Owns `org.freedesktop.impl.portal.desktop.foxycat` and serves the
+//! Screenshot, Settings, OpenURI and Notification backend interfaces at
+//! `/org/freedesktop/portal/desktop`. Screenshot requests register a Request
+//! object at the frontend-provided handle path and complete asynchronously.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,7 +15,10 @@ use zbus::object_server::ObjectServer;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, interface};
 
+use crate::notification::NotificationPortal;
+use crate::open_uri::OpenUriPortal;
 use crate::service::{Outcome, ServiceShared};
+use crate::settings::SettingsPortal;
 
 pub const SERVICE_NAME: &str = "org.freedesktop.impl.portal.desktop.foxycat";
 pub const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -32,7 +35,7 @@ pub struct ScreenshotOptions {
     pub permission_store_checked: bool,
 }
 
-fn option_string(value: &OwnedValue) -> Result<String, String> {
+pub(crate) fn option_string(value: &OwnedValue) -> Result<String, String> {
     <&str>::try_from(value)
         .map(str::to_owned)
         .map_err(|_| "option value is not a string".to_owned())
@@ -82,7 +85,7 @@ pub fn parse_screenshot_options(
 }
 
 /// Validates a D-Bus object path element used for `handle_token`.
-pub fn validate_handle_token(token: &str) -> Result<(), String> {
+pub(crate) fn validate_handle_token(token: &str) -> Result<(), String> {
     if token.is_empty() || token.len() > 255 {
         return Err("handle_token must be a non-empty object path element".to_owned());
     }
@@ -95,7 +98,7 @@ pub fn validate_handle_token(token: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_request_handle(handle: &OwnedObjectPath) -> Result<(), String> {
+pub(crate) fn validate_request_handle(handle: &OwnedObjectPath) -> Result<(), String> {
     let path = handle.as_str();
     if !path.starts_with(REQUEST_PREFIX) || path.len() >= 1024 {
         return Err("invalid Request handle object path".to_owned());
@@ -106,9 +109,9 @@ fn validate_request_handle(handle: &OwnedObjectPath) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_client_fields(app_id: &str, parent_window: &str) -> Result<(), String> {
+pub(crate) fn validate_client_fields(app_id: &str, parent_window: &str) -> Result<(), String> {
     if app_id.len() > 8192 || parent_window.len() > 8192 {
-        return Err("Screenshot request strings are too long".to_owned());
+        return Err("portal request strings are too long".to_owned());
     }
     Ok(())
 }
@@ -276,7 +279,13 @@ pub async fn run_session_service() -> Result<(), String> {
         .name(SERVICE_NAME)
         .map_err(|error| format!("invalid D-Bus service name: {error}"))?
         .serve_at(OBJECT_PATH, ScreenshotPortal { shared })
-        .map_err(|error| format!("failed to export portal object: {error}"))?
+        .map_err(|error| format!("failed to export Screenshot portal object: {error}"))?
+        .serve_at(OBJECT_PATH, SettingsPortal)
+        .map_err(|error| format!("failed to export Settings portal object: {error}"))?
+        .serve_at(OBJECT_PATH, OpenUriPortal)
+        .map_err(|error| format!("failed to export OpenURI portal object: {error}"))?
+        .serve_at(OBJECT_PATH, NotificationPortal::new())
+        .map_err(|error| format!("failed to export Notification portal object: {error}"))?
         .build()
         .await
         .map_err(|error| format!("failed to connect to session bus: {error}"))?;

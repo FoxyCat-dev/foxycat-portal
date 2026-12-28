@@ -1,26 +1,37 @@
-//! D-Bus service integration tests for the Screenshot backend
-//! (`SPEC-PORTAL-001` FR-PORTAL-001/002/012/013).
+//! D-Bus service integration tests for the FoxyCat portal backends
+//! (`SPEC-PORTAL-001` FR-PORTAL-001/002/007/008/012/013/015).
 //!
 //! A private `dbus-daemon --session` is started for each test so these tests do
 //! not depend on or disturb the developer's session bus.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use zbus::Connection;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+use zbus::{Connection, interface};
 
 const SERVICE: &str = "org.freedesktop.impl.portal.desktop.foxycat";
 const PATH: &str = "/org/freedesktop/portal/desktop";
 const SCREENSHOT_IFACE: &str = "org.freedesktop.impl.portal.Screenshot";
+const SETTINGS_IFACE: &str = "org.freedesktop.impl.portal.Settings";
+const OPEN_URI_IFACE: &str = "org.freedesktop.impl.portal.OpenURI";
+const NOTIFICATION_IFACE: &str = "org.freedesktop.impl.portal.Notification";
+const DESKTOP_NOTIFICATIONS_SERVICE: &str = "org.freedesktop.Notifications";
+const DESKTOP_NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
+const APPEARANCE_NAMESPACE: &str = "org.freedesktop.appearance";
 
 struct Harness {
     dbus_daemon: Child,
     portal: Child,
     connection: Connection,
+    bus_address: String,
     _temp: tempfile::TempDir,
 }
 
@@ -34,8 +45,29 @@ impl Drop for Harness {
 }
 
 fn spawn_private_bus() -> (Child, String) {
+    // Use a minimal private bus configuration without service directories so
+    // tests never auto-activate services on the developer's desktop session.
+    let mut config = tempfile::NamedTempFile::new().expect("temp dbus config");
+    write!(
+        config,
+        "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n\
+         <busconfig>\n\
+           <type>session</type>\n\
+           <listen>unix:tmpdir=/tmp</listen>\n\
+           <auth>EXTERNAL</auth>\n\
+           <policy context=\"default\">\n\
+             <allow send_destination=\"*\" eavesdrop=\"true\"/>\n\
+             <allow eavesdrop=\"true\"/>\n\
+             <allow own=\"*\"/>\n\
+           </policy>\n\
+         </busconfig>\n"
+    )
+    .expect("write dbus config");
+    let config_path = config.path().to_owned();
     let mut daemon = Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--print-address=1"])
+        .arg("--nofork")
+        .arg("--print-address=1")
+        .arg(format!("--config-file={}", config_path.display()))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -44,6 +76,7 @@ fn spawn_private_bus() -> (Child, String) {
     let mut reader = BufReader::new(stdout);
     let mut address = String::new();
     reader.read_line(&mut address).expect("read dbus address");
+    drop(config);
     let address = address.trim().to_owned();
     assert!(
         address.starts_with("unix:"),
@@ -52,7 +85,7 @@ fn spawn_private_bus() -> (Child, String) {
     (daemon, address)
 }
 
-fn start_portal(bus_address: &str, config_home: &Path) -> Child {
+fn start_portal(bus_address: &str, config_home: &Path, envs: &[(&str, String)]) -> Child {
     let mut command = Command::new(env!("CARGO_BIN_EXE_foxycat-portal"));
     command
         .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
@@ -63,6 +96,9 @@ fn start_portal(bus_address: &str, config_home: &Path) -> Child {
         .env_remove("WAYLAND_SOCKET")
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
     command.spawn().expect("spawn foxycat-portal")
 }
 
@@ -94,17 +130,22 @@ async fn connect_and_wait_for_service(bus_address: &str) -> Connection {
     }
 }
 
-fn harness() -> Harness {
+fn harness_with_env(envs: &[(&str, String)]) -> Harness {
     let (dbus_daemon, address) = spawn_private_bus();
     let temp = tempfile::tempdir().expect("tempdir");
-    let portal = start_portal(&address, temp.path());
+    let portal = start_portal(&address, temp.path(), envs);
     let connection = zbus::block_on(connect_and_wait_for_service(&address));
     Harness {
         dbus_daemon,
         portal,
         connection,
+        bus_address: address,
         _temp: temp,
     }
+}
+
+fn harness() -> Harness {
+    harness_with_env(&[])
 }
 
 async fn get_property(connection: &Connection, interface: &str, name: &str) -> OwnedValue {
@@ -305,4 +346,628 @@ fn portal_exits_cleanly_when_session_bus_is_lost() {
             None => panic!("foxycat-portal did not exit after session bus loss"),
         }
     }
+}
+
+fn ov(value: impl Into<Value<'static>>) -> OwnedValue {
+    OwnedValue::try_from(value.into()).unwrap()
+}
+
+async fn call_open_uri(
+    connection: &Connection,
+    handle: &str,
+    uri: &str,
+    options: HashMap<String, OwnedValue>,
+) -> zbus::Result<(u32, HashMap<String, OwnedValue>)> {
+    let path = ObjectPath::try_from(handle).expect("valid handle object path");
+    let reply = connection
+        .call_method(
+            Some(SERVICE),
+            PATH,
+            Some(OPEN_URI_IFACE),
+            "OpenURI",
+            &(path, "org.example.App", "", uri, options),
+        )
+        .await?;
+    Ok(reply
+        .body()
+        .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+        .expect("OpenURI response tuple"))
+}
+
+/// REQ: FR-PORTAL-008 — the Settings backend serves appearance values from
+/// the default theme, filters ReadAll namespaces, rejects unknown keys and
+/// works without a Wayland display.
+#[test]
+fn settings_backend_exposes_appearance_values_without_display() {
+    zbus::block_on(async {
+        let fixture = harness();
+        let connection = &fixture.connection;
+
+        let version = get_property(connection, SETTINGS_IFACE, "version").await;
+        assert_eq!(u32::try_from(&version).unwrap(), 1);
+        let introspection = connection
+            .call_method(
+                Some(SERVICE),
+                PATH,
+                Some("org.freedesktop.DBus.Introspectable"),
+                "Introspect",
+                &(),
+            )
+            .await
+            .expect("Introspect reply")
+            .body()
+            .deserialize::<String>()
+            .unwrap();
+        assert!(
+            introspection.contains("<interface name=\"org.freedesktop.impl.portal.Settings\">")
+        );
+        assert!(introspection.contains("<method name=\"ReadAll\">"));
+        assert!(introspection.contains("<arg name=\"namespaces\" type=\"as\" direction=\"in\"/>"));
+        assert!(introspection.contains("<method name=\"Read\">"));
+        assert!(introspection.contains("<arg name=\"namespace\" type=\"s\" direction=\"in\"/>"));
+        assert!(introspection.contains("<arg name=\"key\" type=\"s\" direction=\"in\"/>"));
+        assert!(introspection.contains("<signal name=\"SettingChanged\">"));
+
+        let reply = connection
+            .call_method(
+                Some(SERVICE),
+                PATH,
+                Some(SETTINGS_IFACE),
+                "Read",
+                &(APPEARANCE_NAMESPACE, "color-scheme"),
+            )
+            .await
+            .expect("Read color-scheme");
+        let scheme = reply.body().deserialize::<OwnedValue>().unwrap();
+        assert_eq!(u32::try_from(&scheme).unwrap(), 1);
+
+        let reply = connection
+            .call_method(
+                Some(SERVICE),
+                PATH,
+                Some(SETTINGS_IFACE),
+                "Read",
+                &(APPEARANCE_NAMESPACE, "contrast"),
+            )
+            .await
+            .expect("Read contrast");
+        let contrast = reply.body().deserialize::<OwnedValue>().unwrap();
+        assert_eq!(u32::try_from(&contrast).unwrap(), 0);
+
+        let reply = connection
+            .call_method(
+                Some(SERVICE),
+                PATH,
+                Some(SETTINGS_IFACE),
+                "Read",
+                &(APPEARANCE_NAMESPACE, "accent-color"),
+            )
+            .await
+            .expect("Read accent-color");
+        let accent = reply.body().deserialize::<OwnedValue>().unwrap();
+        let fields = <zbus::zvariant::Structure<'_>>::try_from(&*accent)
+            .unwrap()
+            .into_fields();
+        let (r, g, b, _) = foxycat_theme::Theme::default_theme()
+            .colors
+            .primary
+            .channels_f64();
+        assert_eq!(f64::try_from(&fields[0]).unwrap(), r);
+        assert_eq!(f64::try_from(&fields[1]).unwrap(), g);
+        assert_eq!(f64::try_from(&fields[2]).unwrap(), b);
+        assert_eq!(fields.len(), 3);
+
+        assert!(
+            connection
+                .call_method(
+                    Some(SERVICE),
+                    PATH,
+                    Some(SETTINGS_IFACE),
+                    "Read",
+                    &(APPEARANCE_NAMESPACE, "missing-key"),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            connection
+                .call_method(
+                    Some(SERVICE),
+                    PATH,
+                    Some(SETTINGS_IFACE),
+                    "Read",
+                    &("org.example.other", "color-scheme"),
+                )
+                .await
+                .is_err()
+        );
+
+        let reply = connection
+            .call_method(
+                Some(SERVICE),
+                PATH,
+                Some(SETTINGS_IFACE),
+                "ReadAll",
+                &(Vec::<String>::new(),),
+            )
+            .await
+            .expect("ReadAll all");
+        let values = reply
+            .body()
+            .deserialize::<HashMap<String, HashMap<String, OwnedValue>>>()
+            .unwrap();
+        let appearance = values
+            .get(APPEARANCE_NAMESPACE)
+            .expect("appearance namespace");
+        assert_eq!(appearance.len(), 3);
+        assert!(appearance.contains_key("color-scheme"));
+        assert!(appearance.contains_key("accent-color"));
+        assert!(appearance.contains_key("contrast"));
+
+        let reply = connection
+            .call_method(
+                Some(SERVICE),
+                PATH,
+                Some(SETTINGS_IFACE),
+                "ReadAll",
+                &(vec!["org.example.*".to_owned()],),
+            )
+            .await
+            .expect("ReadAll filtered");
+        let values = reply
+            .body()
+            .deserialize::<HashMap<String, HashMap<String, OwnedValue>>>()
+            .unwrap();
+        assert!(values.is_empty());
+
+        let reply = connection
+            .call_method(
+                Some(SERVICE),
+                PATH,
+                Some(SETTINGS_IFACE),
+                "ReadAll",
+                &(vec!["org.freedesktop.*".to_owned()],),
+            )
+            .await
+            .expect("ReadAll glob");
+        let values = reply
+            .body()
+            .deserialize::<HashMap<String, HashMap<String, OwnedValue>>>()
+            .unwrap();
+        assert!(values.contains_key(APPEARANCE_NAMESPACE));
+
+        // Still responsive after errors.
+        let version = get_property(connection, SETTINGS_IFACE, "version").await;
+        assert_eq!(u32::try_from(&version).unwrap(), 1);
+    });
+}
+
+/// REQ: FR-PORTAL-007 — OpenURI launches supported schemes asynchronously via
+/// `xdg-open` without shell interpolation, validates options/handles, reports
+/// handler failures as response 2, and keeps serving other requests.
+#[test]
+fn open_uri_backend_launches_supported_schemes_and_reports_errors() {
+    let work = tempfile::tempdir().expect("work tempdir");
+    let bin = work.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let log = work.path().join("xdg-open.log");
+    let script = bin.join("xdg-open");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n%s\\n' \"$#\" \"$1\" >> '{}'\ncase \"$1\" in *fail*) exit 3;; esac\nexit 0\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let fixture = harness_with_env(&[
+        ("PATH", path),
+        ("FOXYCAT_TEST_OPEN_LOG", log.display().to_string()),
+    ]);
+
+    zbus::block_on(async {
+        let connection = &fixture.connection;
+        let introspection = connection
+            .call_method(
+                Some(SERVICE),
+                PATH,
+                Some("org.freedesktop.DBus.Introspectable"),
+                "Introspect",
+                &(),
+            )
+            .await
+            .expect("Introspect reply")
+            .body()
+            .deserialize::<String>()
+            .unwrap();
+        assert!(introspection.contains("<interface name=\"org.freedesktop.impl.portal.OpenURI\">"));
+        assert!(introspection.contains("<method name=\"OpenURI\">"));
+        assert!(introspection.contains("<arg name=\"uri\" type=\"s\" direction=\"in\"/>"));
+        assert!(introspection.contains("<arg name=\"response\" type=\"u\" direction=\"out\"/>"));
+        assert!(introspection.contains("<arg name=\"results\" type=\"a{sv}\" direction=\"out\"/>"));
+
+        let handle = "/org/freedesktop/portal/desktop/request/1_2/open1";
+        let http_uri = "https://example.org/path?q=a%20b";
+        let (response, results) = call_open_uri(connection, handle, http_uri, HashMap::new())
+            .await
+            .expect("OpenURI http call");
+        assert_eq!(response, 0);
+        assert!(results.is_empty());
+
+        let mailto_uri = "mailto:user@example.org";
+        let (response, _) = call_open_uri(connection, handle, mailto_uri, HashMap::new())
+            .await
+            .expect("OpenURI mailto call");
+        assert_eq!(response, 0);
+
+        let local_file = work.path().join("note.txt");
+        fs::write(&local_file, "hello").unwrap();
+        let file_uri = foxycat_ui::dnd::file_uri_from_path(&local_file).unwrap();
+        let (response, _) = call_open_uri(connection, handle, &file_uri, HashMap::new())
+            .await
+            .expect("OpenURI file call");
+        assert_eq!(response, 0);
+
+        let mut options = HashMap::new();
+        options.insert("handle_token".to_owned(), ov("open_2"));
+        options.insert("writable".to_owned(), ov(false));
+        options.insert("ask".to_owned(), ov(false));
+        options.insert("activation_token".to_owned(), ov("token"));
+        let weird_uri_base = "https://example.org/a;b?c=$(touch%20";
+        let marker = work.path().join("owned");
+        let marker_text = marker.display().to_string().replace(' ', "%20");
+        let weird_uri = format!("{weird_uri_base}{marker_text})");
+        let (response, _) = call_open_uri(connection, handle, &weird_uri, options)
+            .await
+            .expect("OpenURI literal URI call");
+        assert_eq!(response, 0);
+        assert!(!marker.exists(), "URI must never be executed by a shell");
+
+        let recorded = fs::read_to_string(&log).unwrap();
+        for uri in [http_uri, mailto_uri, file_uri.as_str(), weird_uri.as_str()] {
+            assert!(
+                recorded
+                    .lines()
+                    .collect::<Vec<_>>()
+                    .chunks(2)
+                    .any(|pair| { pair == ["1", uri] }),
+                "handler did not receive literal single argument {uri}: {recorded:?}"
+            );
+        }
+
+        let before_errors = recorded.len();
+        let mut unknown_options = HashMap::new();
+        unknown_options.insert("not_an_option".to_owned(), ov(true));
+        for (handle, uri, options) in [
+            (handle, "ftp://example.org/file", HashMap::new()),
+            (handle, "not-a-uri", HashMap::new()),
+            (handle, "https://", HashMap::new()),
+            (handle, "https://example.org/bad%zz", HashMap::new()),
+            (handle, "file:///definitely/not/a/real/file", HashMap::new()),
+            (handle, "https://example.org/fail", HashMap::new()),
+            (
+                "/not/the/portal/request/path",
+                "https://example.org/a",
+                HashMap::new(),
+            ),
+            (handle, "https://example.org/a", unknown_options),
+        ] {
+            let (response, results) = call_open_uri(connection, handle, uri, options)
+                .await
+                .expect("OpenURI rejected call");
+            assert_eq!(response, 2, "URI {uri} should fail");
+            assert!(results.is_empty());
+        }
+        let after_errors = fs::read_to_string(&log).unwrap();
+        assert_eq!(before_errors, recorded.len());
+        let added = after_errors
+            .strip_prefix(&recorded)
+            .expect("handler log is append-only");
+        assert_eq!(
+            added.lines().collect::<Vec<_>>(),
+            vec!["1", "https://example.org/fail"],
+            "only valid URI with failing handler should reach xdg-open"
+        );
+
+        // Concurrent calls resolve independently through worker threads.
+        let (first, second) = futures::future::join(
+            call_open_uri(
+                connection,
+                handle,
+                "https://example.org/one",
+                HashMap::new(),
+            ),
+            call_open_uri(
+                connection,
+                handle,
+                "https://example.org/two",
+                HashMap::new(),
+            ),
+        )
+        .await;
+        assert_eq!(first.unwrap().0, 0);
+        assert_eq!(second.unwrap().0, 0);
+
+        // Other interfaces still work without a Wayland display.
+        let version = get_property(connection, SETTINGS_IFACE, "version").await;
+        assert_eq!(u32::try_from(&version).unwrap(), 1);
+    });
+}
+
+#[derive(Debug, Clone)]
+struct NotifyCall {
+    app_name: String,
+    replaces_id: u32,
+    app_icon: String,
+    summary: String,
+    body: String,
+    actions: Vec<String>,
+    hints: HashMap<String, OwnedValue>,
+    expire_timeout: i32,
+}
+
+#[derive(Clone)]
+struct MockNotifications {
+    next_id: Arc<AtomicU32>,
+    calls: Arc<Mutex<Vec<NotifyCall>>>,
+    closed: Arc<Mutex<Vec<u32>>>,
+    fail: Arc<AtomicBool>,
+}
+
+impl MockNotifications {
+    fn new() -> Self {
+        Self {
+            next_id: Arc::new(AtomicU32::new(100)),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            closed: Arc::new(Mutex::new(Vec::new())),
+            fail: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[interface(name = "org.freedesktop.Notifications")]
+impl MockNotifications {
+    #[allow(clippy::too_many_arguments)]
+    async fn notify(
+        &self,
+        app_name: &str,
+        replaces_id: u32,
+        app_icon: &str,
+        summary: &str,
+        body: &str,
+        actions: Vec<String>,
+        hints: HashMap<String, OwnedValue>,
+        expire_timeout: i32,
+    ) -> zbus::fdo::Result<u32> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(zbus::fdo::Error::Failed("forced failure".to_owned()));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.calls.lock().unwrap().push(NotifyCall {
+            app_name: app_name.to_owned(),
+            replaces_id,
+            app_icon: app_icon.to_owned(),
+            summary: summary.to_owned(),
+            body: body.to_owned(),
+            actions,
+            hints,
+            expire_timeout,
+        });
+        Ok(id)
+    }
+
+    async fn close_notification(&self, id: u32) -> zbus::fdo::Result<()> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(zbus::fdo::Error::Failed("forced failure".to_owned()));
+        }
+        self.closed.lock().unwrap().push(id);
+        Ok(())
+    }
+}
+
+async fn start_mock_notifications(address: &str) -> (Connection, MockNotifications) {
+    let mock = MockNotifications::new();
+    let connection = zbus::connection::Builder::address(address)
+        .expect("valid mock bus address")
+        .name(DESKTOP_NOTIFICATIONS_SERVICE)
+        .expect("valid notification service name")
+        .serve_at(DESKTOP_NOTIFICATIONS_PATH, mock.clone())
+        .expect("serve mock notification interface")
+        .build()
+        .await
+        .expect("start mock notification service");
+    (connection, mock)
+}
+
+async fn call_add_notification(
+    connection: &Connection,
+    app_id: &str,
+    id: &str,
+    notification: HashMap<String, OwnedValue>,
+) -> zbus::Result<()> {
+    connection
+        .call_method(
+            Some(SERVICE),
+            PATH,
+            Some(NOTIFICATION_IFACE),
+            "AddNotification",
+            &(app_id, id, notification),
+        )
+        .await
+        .map(|_| ())
+}
+
+async fn call_remove_notification(
+    connection: &Connection,
+    app_id: &str,
+    id: &str,
+) -> zbus::Result<()> {
+    connection
+        .call_method(
+            Some(SERVICE),
+            PATH,
+            Some(NOTIFICATION_IFACE),
+            "RemoveNotification",
+            &(app_id, id),
+        )
+        .await
+        .map(|_| ())
+}
+
+/// REQ: FR-PORTAL-003, FR-PORTAL-012, FR-PORTAL-015 — notifications forward
+/// fields/priority/icon to org.freedesktop.Notifications, replace same-id
+/// notifications, close on remove, ignore unsupported fields, report service
+/// failures as errors without crashing, and remain in-memory only.
+#[test]
+fn notification_backend_forwards_replaces_and_removes_notifications() {
+    zbus::block_on(async {
+        let fixture = harness();
+        let connection = &fixture.connection;
+
+        let version = get_property(connection, NOTIFICATION_IFACE, "version").await;
+        assert_eq!(u32::try_from(&version).unwrap(), 2);
+        let supported = get_property(connection, NOTIFICATION_IFACE, "SupportedOptions").await;
+        let supported = HashMap::<String, OwnedValue>::try_from(supported).unwrap();
+        assert!(supported.is_empty());
+        let introspection = connection
+            .call_method(
+                Some(SERVICE),
+                PATH,
+                Some("org.freedesktop.DBus.Introspectable"),
+                "Introspect",
+                &(),
+            )
+            .await
+            .expect("Introspect reply")
+            .body()
+            .deserialize::<String>()
+            .unwrap();
+        assert!(
+            introspection.contains("<interface name=\"org.freedesktop.impl.portal.Notification\">")
+        );
+        assert!(introspection.contains("<method name=\"AddNotification\">"));
+        assert!(introspection.contains("<method name=\"RemoveNotification\">"));
+        assert!(
+            introspection
+                .contains("<property name=\"SupportedOptions\" type=\"a{sv}\" access=\"read\">")
+        );
+
+        let mut notification = HashMap::new();
+        notification.insert("title".to_owned(), ov("Build finished"));
+        notification.insert("body".to_owned(), ov("All tests passed"));
+        notification.insert("priority".to_owned(), ov("high"));
+        notification.insert("icon".to_owned(), ov("dialog-information"));
+        notification.insert("buttons".to_owned(), ov("ignored"));
+        notification.insert("default-action".to_owned(), ov("ignored"));
+
+        // No notification service on the private bus: method fails cleanly.
+        assert!(
+            call_add_notification(
+                connection,
+                "org.example.App",
+                "notification-1",
+                notification.clone()
+            )
+            .await
+            .is_err()
+        );
+        let version = get_property(connection, NOTIFICATION_IFACE, "version").await;
+        assert_eq!(u32::try_from(&version).unwrap(), 2);
+
+        let (_mock_connection, mock) = start_mock_notifications(&fixture.bus_address).await;
+
+        call_add_notification(
+            connection,
+            "org.example.App",
+            "notification-1",
+            notification.clone(),
+        )
+        .await
+        .expect("first AddNotification");
+        let calls = mock.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].app_name, "org.example.App");
+        assert_eq!(calls[0].replaces_id, 0);
+        assert_eq!(calls[0].app_icon, "dialog-information");
+        assert_eq!(calls[0].summary, "Build finished");
+        assert_eq!(calls[0].body, "All tests passed");
+        assert!(calls[0].actions.is_empty());
+        assert_eq!(calls[0].expire_timeout, -1);
+        assert_eq!(u8::try_from(&calls[0].hints["urgency"]).unwrap(), 2);
+
+        notification.insert("title".to_owned(), ov("Replaced title"));
+        notification.insert("priority".to_owned(), ov("low"));
+        call_add_notification(
+            connection,
+            "org.example.App",
+            "notification-1",
+            notification.clone(),
+        )
+        .await
+        .expect("replacement AddNotification");
+        let calls = mock.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].replaces_id, 100);
+        assert_eq!(calls[1].summary, "Replaced title");
+        assert_eq!(u8::try_from(&calls[1].hints["urgency"]).unwrap(), 0);
+
+        notification.insert("title".to_owned(), ov("Other app"));
+        call_add_notification(
+            connection,
+            "org.example.Other",
+            "notification-1",
+            notification,
+        )
+        .await
+        .expect("other app AddNotification");
+        let calls = mock.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2].replaces_id, 0);
+        assert_eq!(calls[2].app_name, "org.example.Other");
+
+        // Unknown IDs are a no-op success.
+        call_remove_notification(connection, "org.example.App", "unknown")
+            .await
+            .expect("remove unknown notification");
+        assert!(mock.closed.lock().unwrap().is_empty());
+
+        call_remove_notification(connection, "org.example.Other", "notification-1")
+            .await
+            .expect("remove other app notification");
+        assert_eq!(*mock.closed.lock().unwrap(), vec![102]);
+        call_remove_notification(connection, "org.example.Other", "notification-1")
+            .await
+            .expect("remove already removed notification");
+        assert_eq!(*mock.closed.lock().unwrap(), vec![102]);
+
+        call_remove_notification(connection, "org.example.App", "notification-1")
+            .await
+            .expect("remove replaced notification");
+        assert_eq!(*mock.closed.lock().unwrap(), vec![102, 101]);
+
+        // Service-side failures propagate as D-Bus errors and leave the backend alive.
+        mock.fail.store(true, Ordering::SeqCst);
+        assert!(
+            call_add_notification(
+                connection,
+                "org.example.Fail",
+                "notification-fail",
+                HashMap::new()
+            )
+            .await
+            .is_err()
+        );
+        let version = get_property(connection, NOTIFICATION_IFACE, "version").await;
+        assert_eq!(u32::try_from(&version).unwrap(), 2);
+        mock.fail.store(false, Ordering::SeqCst);
+        call_remove_notification(connection, "org.example.Fail", "notification-fail")
+            .await
+            .expect("failed add left no mapping");
+    });
 }
