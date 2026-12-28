@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.foxycat
+Exec=/usr/libexec/foxycat-portal
+SystemdService=foxycat-portal.service

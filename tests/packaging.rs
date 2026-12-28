@@ -130,6 +130,8 @@ fn packaging_sources_match_portal_contract() {
         "packaging/foxycat.portal",
         "packaging/foxycat-portals.conf",
         "packaging/foxycat-portal.service",
+        "packaging/org.freedesktop.impl.portal.desktop.foxycat.service",
+        "$(DATADIR)/dbus-1/services",
         "$(DATADIR)/xdg-desktop-portal/portals",
         "$(DATADIR)/xdg-desktop-portal",
         "$(SYSTEMD_USER_UNIT_DIR)",
@@ -140,6 +142,27 @@ fn packaging_sources_match_portal_contract() {
             "Makefile is missing install wiring for {required}"
         );
     }
+
+    let dbus_service = fs::read_to_string(repo_path(
+        "packaging/org.freedesktop.impl.portal.desktop.foxycat.service",
+    ))
+    .unwrap();
+    let dbus_service = parse_ini(&dbus_service);
+    let service = dbus_service
+        .get("D-BUS Service")
+        .expect("[D-BUS Service] section");
+    assert_eq!(
+        service.get("Name").map(String::as_str),
+        Some(PORTAL_BUS_NAME)
+    );
+    assert_eq!(
+        service.get("Exec").map(String::as_str),
+        Some("/usr/libexec/foxycat-portal")
+    );
+    assert_eq!(
+        service.get("SystemdService").map(String::as_str),
+        Some("foxycat-portal.service")
+    );
 }
 
 struct ProcessGuard(Child);
@@ -260,10 +283,24 @@ fn packaging_installs_and_routes_through_real_frontend() {
     let installed_portal = dest.join("usr/share/xdg-desktop-portal/portals/foxycat.portal");
     let installed_conf = dest.join("usr/share/xdg-desktop-portal/foxycat-portals.conf");
     let installed_unit = dest.join("usr/lib/systemd/user/foxycat-portal.service");
+    let installed_dbus_service =
+        dest.join("usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.foxycat.service");
     let installed_exec = dest.join("usr/libexec/foxycat-portal");
     for path in [&installed_portal, &installed_conf, &installed_unit] {
         assert!(path.is_file(), "missing installed file {}", path.display());
     }
+    assert!(
+        installed_dbus_service.is_file(),
+        "missing installed file {}",
+        installed_dbus_service.display()
+    );
+    assert_eq!(
+        fs::read_to_string(&installed_dbus_service).unwrap(),
+        fs::read_to_string(repo_path(
+            "packaging/org.freedesktop.impl.portal.desktop.foxycat.service"
+        ))
+        .unwrap()
+    );
     assert_eq!(
         fs::read_to_string(&installed_portal).unwrap(),
         fs::read_to_string(repo_path("packaging/foxycat.portal")).unwrap()
