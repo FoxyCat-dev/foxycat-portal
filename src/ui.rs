@@ -1161,7 +1161,8 @@ fn scrim_block<'a>(
 }
 
 fn selection_block(tokens: &FoxyTheme, width: i32, height: i32) -> Element<'static, Message> {
-    let border_color = style::to_iced_color(tokens.colors.primary);
+    let border_color = style::to_iced_color(tokens.colors.secondary);
+    let radius = tokens.radii.small;
     container(Space::new())
         .width(Length::Fixed(width as f32))
         .height(Length::Fixed(height as f32))
@@ -1170,8 +1171,8 @@ fn selection_block(tokens: &FoxyTheme, width: i32, height: i32) -> Element<'stat
             background: None,
             border: Border {
                 color: border_color,
-                width: 3.0,
-                radius: 0.0.into(),
+                width: 2.0,
+                radius: radius.into(),
             },
             shadow: Default::default(),
             snap: false,

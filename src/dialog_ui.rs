@@ -1713,7 +1713,7 @@ fn primary_button_style(
         base.border = Border {
             color: style::to_iced_color(tokens.colors.focus_ring),
             width: 2.0,
-            radius: tokens.radii.medium.into(),
+            radius: tokens.radii.small.into(),
         };
     }
     base
@@ -1729,7 +1729,7 @@ fn secondary_button_style(
         base.border = Border {
             color: style::to_iced_color(tokens.colors.focus_ring),
             width: 2.0,
-            radius: tokens.radii.medium.into(),
+            radius: tokens.radii.small.into(),
         };
     }
     base
@@ -1748,7 +1748,7 @@ fn row_button_style(
     let background = if selected {
         Some(Background::Color(style::to_iced_color(style::mix(
             tokens.colors.surface,
-            tokens.colors.primary,
+            tokens.colors.secondary,
             0.28,
         ))))
     } else if hovered {
@@ -1785,9 +1785,13 @@ fn pick_list_style(tokens: &FoxyTheme) -> iced::widget::pick_list::Style {
         handle_color: style::to_iced_color(tokens.colors.text_muted),
         background: Background::Color(style::to_iced_color(tokens.colors.background)),
         border: Border {
-            color: style::to_iced_color(tokens.colors.border),
+            color: style::to_iced_color(style::mix(
+                tokens.colors.background,
+                tokens.colors.border,
+                0.26,
+            )),
             width: 1.0,
-            radius: tokens.radii.medium.into(),
+            radius: tokens.radii.small.into(),
         },
     }
 }
