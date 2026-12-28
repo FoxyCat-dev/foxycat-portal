@@ -1,9 +1,13 @@
 //! iced + `foxycat-ui` layer-shell screenshot overlay (`SPEC-PORTAL-001`
 //! FR-PORTAL-003/010/013).
 //!
-//! The daemon runs on its own thread with a background layer-shell runtime and
-//! creates an overlay surface on every connected output for the active
-//! screenshot request. Overlay surfaces are closed and awaited before the
+//! The daemon runs on its own thread with a background layer-shell runtime.
+//! For each request it first captures a frozen logical-orientation frame of
+//! every connected output, then creates an overlay surface per output showing
+//! that preview under a translucent theme scrim with an un-dimmed selection
+//! cutout. This keeps the desktop visible through the tiny-skia software
+//! renderer even though its Wayland layer surfaces present opaque pixels.
+//! Overlay surfaces are closed and awaited before the final fresh
 //! separate-connection screencopy capture starts.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -14,9 +18,12 @@ use std::time::Duration;
 use foxycat_ui::iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use foxycat_ui::iced::futures::{StreamExt, stream::BoxStream};
 use foxycat_ui::iced::keyboard::{Event as KeyboardEvent, Key, key::Named};
-use foxycat_ui::iced::widget::{Space, button, column, container, mouse_area, row, stack, text};
+use foxycat_ui::iced::widget::{
+    Space, button, column, container, image as image_widget, mouse_area, row, stack, text,
+};
 use foxycat_ui::iced::{
-    self, Alignment, Border, Color, Element, Length, Point, Subscription, Task, Theme, mouse,
+    self, Alignment, Border, Color, ContentFit, Element, Length, Point, Subscription, Task, Theme,
+    mouse,
 };
 use foxycat_ui::shell::{
     ExWlSettings, ExWlShellCustomAction, ExWlShellCustomActionWithId, KeyboardInteractivity,
@@ -28,7 +35,8 @@ use foxycat_ui::{icons, style, surfaces};
 use tracing::debug;
 
 use crate::capture::{
-    CaptureRequest, OutputTarget, output_logical_position, output_logical_size, transform_from_wl,
+    CaptureRequest, OutputTarget, capture_screenshot, output_logical_position, output_logical_size,
+    transform_from_wl,
 };
 use crate::geometry::Rect;
 use crate::locale::{ScreenshotStrings, current_locale};
@@ -47,6 +55,17 @@ impl Hash for UiStateSlot {
 struct CaptureStateSlot(Arc<Mutex<Option<UnboundedReceiver<CaptureResult>>>>);
 
 impl Hash for CaptureStateSlot {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0) as usize).hash(state);
+    }
+}
+
+type PreviewResult = (u64, Vec<(u32, Result<image_widget::Handle, String>)>);
+
+#[derive(Clone)]
+struct PreviewStateSlot(Arc<Mutex<Option<UnboundedReceiver<PreviewResult>>>>);
+
+impl Hash for PreviewStateSlot {
     fn hash<H: Hasher>(&self, state: &mut H) {
         (Arc::as_ptr(&self.0) as usize).hash(state);
     }
@@ -115,6 +134,7 @@ enum Message {
         position: Point,
     },
     PointerReleased(iced::window::Id),
+    PreviewFinished(PreviewResult),
     CaptureFinished(CaptureResult),
 }
 
@@ -157,6 +177,16 @@ fn capture_result_stream(slot: &CaptureStateSlot) -> BoxStream<'static, Message>
     .boxed()
 }
 
+fn preview_result_stream(slot: &PreviewStateSlot) -> BoxStream<'static, Message> {
+    let receiver = slot.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    futures::stream::unfold(receiver, |receiver| async move {
+        let mut receiver = receiver?;
+        let result = receiver.next().await?;
+        Some((Message::PreviewFinished(result), Some(receiver)))
+    })
+    .boxed()
+}
+
 fn raw_event_filter(
     event: iced::Event,
     _status: iced::event::Status,
@@ -195,6 +225,8 @@ enum PendingOutcome {
 
 #[derive(Debug, Clone)]
 enum Stage {
+    WaitingForOutputs,
+    PreparingPreview,
     Interactive(Interaction),
     Closing(PendingOutcome),
     Capturing,
@@ -204,6 +236,7 @@ struct ActiveRequest {
     id: u64,
     windows: BTreeSet<iced::window::Id>,
     stage: Stage,
+    previews: HashMap<u32, image_widget::Handle>,
     cancelled: bool,
 }
 
@@ -219,8 +252,10 @@ struct OverlayApp {
     active: Option<ActiveRequest>,
     queue: VecDeque<u64>,
     capture_tx: UnboundedSender<CaptureResult>,
+    preview_tx: UnboundedSender<PreviewResult>,
     ui_slot: UiStateSlot,
     capture_slot: CaptureStateSlot,
+    preview_slot: PreviewStateSlot,
 }
 
 impl OverlayApp {
@@ -231,6 +266,7 @@ impl OverlayApp {
             iced::window::close_requests().map(Message::CloseRequested),
             iced::event::listen_raw(raw_event_filter),
             Subscription::run_with(self.ui_slot.clone(), ui_command_stream),
+            Subscription::run_with(self.preview_slot.clone(), preview_result_stream),
             Subscription::run_with(self.capture_slot.clone(), capture_result_stream),
         ])
     }
@@ -251,6 +287,7 @@ impl OverlayApp {
                 self.handle_pointer_moved(window, position)
             }
             Message::PointerReleased(window) => self.handle_pointer_released(window),
+            Message::PreviewFinished((id, frames)) => self.handle_preview_finished(id, frames),
             Message::CaptureFinished((id, outcome)) => self.handle_capture_finished(id, outcome),
         }
     }
@@ -285,6 +322,14 @@ impl OverlayApp {
             return Task::none();
         }
         active.cancelled = true;
+        if matches!(
+            active.stage,
+            Stage::WaitingForOutputs | Stage::PreparingPreview
+        ) {
+            self.shared.complete_request(id, Outcome::Cancelled);
+            self.active = None;
+            return self.activate_next();
+        }
         if matches!(active.stage, Stage::Interactive(_)) {
             self.begin_closing(PendingOutcome::Cancel)
         } else {
@@ -306,11 +351,116 @@ impl OverlayApp {
             self.active = Some(ActiveRequest {
                 id,
                 windows: BTreeSet::new(),
-                stage: Stage::Interactive(Interaction::Chooser),
+                stage: Stage::WaitingForOutputs,
+                previews: HashMap::new(),
                 cancelled: false,
             });
-            return self.ensure_active_overlays();
+            if self.outputs.is_empty() {
+                return Task::none();
+            }
+            return self.begin_preview_capture();
         }
+    }
+
+    fn begin_preview_capture(&mut self) -> Task<Message> {
+        let Some(active) = self.active.as_mut() else {
+            return Task::none();
+        };
+        if !matches!(active.stage, Stage::WaitingForOutputs) {
+            return Task::none();
+        }
+        if self.outputs.is_empty() {
+            return Task::none();
+        }
+        let outputs: Vec<OutputSnapshot> = self.outputs.values().cloned().collect();
+        active.previews.clear();
+        active.stage = Stage::PreparingPreview;
+        let request_id = active.id;
+        self.spawn_preview(request_id, outputs);
+        Task::none()
+    }
+
+    fn spawn_preview(&self, request_id: u64, outputs: Vec<OutputSnapshot>) {
+        let sender = self.preview_tx.clone();
+        let output_ids: Vec<u32> = outputs.iter().map(|output| output.id).collect();
+        let spawn_result = std::thread::Builder::new()
+            .name("foxycat-portal-preview".to_owned())
+            .spawn(move || {
+                let frames = outputs
+                    .into_iter()
+                    .map(|output| {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                            || -> Result<image_widget::Handle, String> {
+                                let request = CaptureRequest {
+                                    target: output.target(),
+                                    region: None,
+                                };
+                                let image = capture_screenshot(&request)
+                                    .map_err(|error| error.to_string())?;
+                                Ok(image_widget::Handle::from_rgba(
+                                    image.width,
+                                    image.height,
+                                    image.rgba,
+                                ))
+                            },
+                        ))
+                        .unwrap_or_else(|_| Err("screenshot preview worker panicked".to_owned()));
+                        (output.id, result)
+                    })
+                    .collect();
+                let _ = sender.unbounded_send((request_id, frames));
+            });
+        if let Err(error) = spawn_result {
+            let frames = output_ids
+                .into_iter()
+                .map(|id| (id, Err(format!("failed to start preview capture: {error}"))))
+                .collect();
+            let _ = self.preview_tx.unbounded_send((request_id, frames));
+        }
+    }
+
+    fn handle_preview_finished(
+        &mut self,
+        id: u64,
+        frames: Vec<(u32, Result<image_widget::Handle, String>)>,
+    ) -> Task<Message> {
+        let valid = self.active.as_ref().is_some_and(|active| {
+            active.id == id && matches!(active.stage, Stage::PreparingPreview)
+        });
+        if !valid {
+            return Task::none();
+        }
+        if self.active.as_ref().is_some_and(|active| active.cancelled) {
+            self.shared.complete_request(id, Outcome::Cancelled);
+            self.active = None;
+            return self.activate_next();
+        }
+        let mut error = None;
+        if let Some(active) = self.active.as_mut() {
+            if frames.is_empty() {
+                error = Some("screenshot preview returned no outputs".to_owned());
+            }
+            for (output_id, result) in frames {
+                match result {
+                    Ok(handle) => {
+                        active.previews.insert(output_id, handle);
+                    }
+                    Err(message) => {
+                        error = Some(message);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(message) = error {
+            self.shared.complete_request(id, Outcome::Error(message));
+            self.active = None;
+            return self.activate_next();
+        }
+        if let Some(active) = self.active.as_mut() {
+            active.stage = Stage::Interactive(Interaction::Chooser);
+        }
+        self.ensure_active_overlays()
     }
 
     fn ensure_active_overlays(&mut self) -> Task<Message> {
@@ -357,7 +507,15 @@ impl OverlayApp {
                 if let Some(snapshot) = OutputSnapshot::from_info(&output) {
                     self.outputs.insert(snapshot.id, snapshot);
                 }
-                self.ensure_active_overlays()
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| matches!(active.stage, Stage::WaitingForOutputs))
+                {
+                    self.begin_preview_capture()
+                } else {
+                    self.ensure_active_overlays()
+                }
             }
             ShellEvent::OutputUpdated(output) => {
                 if let Some(snapshot) = OutputSnapshot::from_info(&output) {
@@ -635,6 +793,9 @@ impl OverlayApp {
             }
             let cancelled = active.cancelled;
             match &active.stage {
+                Stage::WaitingForOutputs | Stage::PreparingPreview | Stage::Capturing => {
+                    Action::Wait
+                }
                 Stage::Interactive(_) => {
                     let message = if self.outputs.is_empty() {
                         "no outputs are connected for screenshot capture".to_owned()
@@ -654,7 +815,6 @@ impl OverlayApp {
                         _ => Action::Wait,
                     }
                 }
-                Stage::Capturing => Action::Wait,
             }
         };
         match action {
@@ -745,20 +905,50 @@ impl OverlayApp {
         match &active.stage {
             Stage::Interactive(Interaction::Area { .. }) => self.area_view(window),
             Stage::Interactive(Interaction::Chooser) => {
-                let background = scrim_block(
-                    &self.tokens,
-                    Length::Fill,
-                    Length::Fill,
-                    Space::new().into(),
-                );
+                let preview = self.preview_layer(window);
+                let background = if let Some(preview) = preview {
+                    let scrim = scrim_block(
+                        &self.tokens,
+                        Length::Fill,
+                        Length::Fill,
+                        Space::new().into(),
+                    );
+                    stack([preview, scrim])
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into()
+                } else {
+                    scrim_block(
+                        &self.tokens,
+                        Length::Fill,
+                        Length::Fill,
+                        Space::new().into(),
+                    )
+                };
                 let card = self.chooser_card(window);
                 stack([background, card])
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into()
             }
-            Stage::Closing(_) | Stage::Capturing => empty_view(),
+            Stage::WaitingForOutputs
+            | Stage::PreparingPreview
+            | Stage::Closing(_)
+            | Stage::Capturing => empty_view(),
         }
+    }
+
+    fn preview_layer(&self, window: iced::window::Id) -> Option<Element<'_, Message>> {
+        let active = self.active.as_ref()?;
+        let output_id = self.output_id_for_window(window)?;
+        let handle = active.previews.get(&output_id)?;
+        Some(
+            image_widget(handle.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(ContentFit::Fill)
+                .into(),
+        )
     }
 
     fn output_logical_size_for_window(&self, window: iced::window::Id) -> Option<(i32, i32)> {
@@ -787,12 +977,17 @@ impl OverlayApp {
     }
 
     fn area_view(&self, window: iced::window::Id) -> Element<'_, Message> {
-        let backdrop = scrim_block(
-            &self.tokens,
-            Length::Fill,
-            Length::Fill,
-            Space::new().into(),
-        );
+        let preview = self.preview_layer(window);
+        let has_preview = preview.is_some();
+        let image_layer: Element<'_, Message> = preview.unwrap_or_else(|| {
+            scrim_block(
+                &self.tokens,
+                Length::Fill,
+                Length::Fill,
+                Space::new().into(),
+            )
+        });
+
         let base: Element<'_, Message> =
             if let (Some(rect), Some((logical_width, logical_height))) = (
                 self.selection_preview(window),
@@ -800,31 +995,31 @@ impl OverlayApp {
             ) {
                 let mut rows: Vec<Element<'_, Message>> = Vec::new();
                 if rect.y > 0 {
-                    rows.push(
-                        container(Space::new())
-                            .width(Length::Fill)
-                            .height(Length::Fixed(rect.y as f32))
-                            .into(),
-                    );
+                    rows.push(scrim_block(
+                        &self.tokens,
+                        Length::Fill,
+                        Length::Fixed(rect.y as f32),
+                        Space::new().into(),
+                    ));
                 }
                 let mut middle: Vec<Element<'_, Message>> = Vec::new();
                 if rect.x > 0 {
-                    middle.push(
-                        container(Space::new())
-                            .width(Length::Fixed(rect.x as f32))
-                            .height(Length::Fill)
-                            .into(),
-                    );
+                    middle.push(scrim_block(
+                        &self.tokens,
+                        Length::Fixed(rect.x as f32),
+                        Length::Fill,
+                        Space::new().into(),
+                    ));
                 }
                 middle.push(selection_block(&self.tokens, rect.width, rect.height));
                 let right = logical_width - (rect.x + rect.width);
                 if right > 0 {
-                    middle.push(
-                        container(Space::new())
-                            .width(Length::Fixed(right as f32))
-                            .height(Length::Fill)
-                            .into(),
-                    );
+                    middle.push(scrim_block(
+                        &self.tokens,
+                        Length::Fixed(right as f32),
+                        Length::Fill,
+                        Space::new().into(),
+                    ));
                 }
                 rows.push(
                     row(middle)
@@ -834,21 +1029,32 @@ impl OverlayApp {
                 );
                 let bottom = logical_height - (rect.y + rect.height);
                 if bottom > 0 {
-                    rows.push(
-                        container(Space::new())
-                            .width(Length::Fill)
-                            .height(Length::Fixed(bottom as f32))
-                            .into(),
-                    );
+                    rows.push(scrim_block(
+                        &self.tokens,
+                        Length::Fill,
+                        Length::Fixed(bottom as f32),
+                        Space::new().into(),
+                    ));
                 }
                 let positioned: Element<'_, Message> =
                     column(rows).width(Length::Fill).height(Length::Fill).into();
-                stack([backdrop, positioned])
+                stack([image_layer, positioned])
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            } else if has_preview {
+                let scrim = scrim_block(
+                    &self.tokens,
+                    Length::Fill,
+                    Length::Fill,
+                    Space::new().into(),
+                );
+                stack([image_layer, scrim])
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into()
             } else {
-                backdrop
+                image_layer
             };
 
         let hint_text = text(self.strings.area_hint)
@@ -956,13 +1162,12 @@ fn scrim_block<'a>(
 
 fn selection_block(tokens: &FoxyTheme, width: i32, height: i32) -> Element<'static, Message> {
     let border_color = style::to_iced_color(tokens.colors.primary);
-    let fill_color = style::to_iced_color(tokens.colors.surface);
     container(Space::new())
         .width(Length::Fixed(width as f32))
         .height(Length::Fixed(height as f32))
         .style(move |_| iced::widget::container::Style {
             text_color: None,
-            background: Some(iced::Background::Color(fill_color)),
+            background: None,
             border: Border {
                 color: border_color,
                 width: 3.0,
@@ -982,8 +1187,10 @@ pub fn run_ui(
 ) -> Result<(), String> {
     let (shell_broadcast, shell_events) = channel();
     let (capture_tx, capture_rx) = iced::futures::channel::mpsc::unbounded();
+    let (preview_tx, preview_rx) = iced::futures::channel::mpsc::unbounded();
     let ui_slot = UiStateSlot(Arc::new(Mutex::new(Some(ui_receiver))));
     let capture_slot = CaptureStateSlot(Arc::new(Mutex::new(Some(capture_rx))));
+    let preview_slot = PreviewStateSlot(Arc::new(Mutex::new(Some(preview_rx))));
     let tokens = FoxyTheme::default();
     let iced_theme = style::iced_theme(&tokens);
     let strings = ScreenshotStrings::for_locale(current_locale());
@@ -1001,8 +1208,10 @@ pub fn run_ui(
             active: None,
             queue: VecDeque::new(),
             capture_tx: capture_tx.clone(),
+            preview_tx: preview_tx.clone(),
             ui_slot: ui_slot.clone(),
             capture_slot: capture_slot.clone(),
+            preview_slot: preview_slot.clone(),
         };
         (state, Task::none())
     };
@@ -1038,6 +1247,7 @@ mod tests {
         let shared = Arc::new(ServiceShared::new(PortalConfig::default()));
         let (_shell_tx, shell_events) = channel();
         let (capture_tx, _capture_rx) = iced::futures::channel::mpsc::unbounded();
+        let (preview_tx, _preview_rx) = iced::futures::channel::mpsc::unbounded();
         let tokens = FoxyTheme::default();
         let iced_theme = style::iced_theme(&tokens);
         let mut outputs = BTreeMap::new();
@@ -1070,12 +1280,15 @@ mod tests {
                 id: 42,
                 windows: BTreeSet::from([window]),
                 stage,
+                previews: HashMap::new(),
                 cancelled: false,
             }),
             queue: VecDeque::new(),
             capture_tx,
+            preview_tx,
             ui_slot: UiStateSlot(Arc::new(Mutex::new(None))),
             capture_slot: CaptureStateSlot(Arc::new(Mutex::new(None))),
+            preview_slot: PreviewStateSlot(Arc::new(Mutex::new(None))),
         }
     }
 
@@ -1206,6 +1419,50 @@ mod tests {
         let outputs: BTreeSet<u32> = app.window_outputs.values().copied().collect();
         assert_eq!(outputs, BTreeSet::from([7, 9]));
         assert_eq!(app.active.as_ref().unwrap().windows.len(), 2);
+    }
+
+    /// REQ: FR-PORTAL-013 — a completed preview installs the per-output frame
+    /// and switches the request to the interactive chooser before surfaces
+    /// are created; failures complete the request with portal error outcome.
+    #[test]
+    fn preview_completion_and_failure_drive_overlay_state() {
+        let window = iced::window::Id::unique();
+        let mut app = test_app(Stage::PreparingPreview, window, 7);
+        app.active.as_mut().unwrap().windows.clear();
+        app.window_outputs.clear();
+        let handle = image_widget::Handle::from_rgba(1, 1, vec![255, 138, 31, 255]);
+        let _ = app.handle_preview_finished(42, vec![(7, Ok(handle))]);
+        let active = app.active.as_ref().unwrap();
+        assert!(matches!(
+            active.stage,
+            Stage::Interactive(Interaction::Chooser)
+        ));
+        assert!(active.previews.contains_key(&7));
+        assert_eq!(active.windows.len(), 1);
+
+        let mut app = test_app(Stage::PreparingPreview, window, 7);
+        let (id, mut rx) = app.shared.create_request();
+        app.active.as_mut().unwrap().id = id;
+        let _ = app.handle_preview_finished(id, vec![(7, Err("preview failed".to_owned()))]);
+        assert!(app.active.is_none());
+        assert_eq!(
+            futures::executor::block_on(&mut rx),
+            Ok(Outcome::Error("preview failed".to_owned()))
+        );
+    }
+
+    /// REQ: FR-PORTAL-002, FR-PORTAL-013 — requesting cancellation while the
+    /// preview is still being captured resolves the portal request as
+    /// cancelled without ever creating overlay surfaces.
+    #[test]
+    fn preview_cancellation_resolves_pending_request() {
+        let window = iced::window::Id::unique();
+        let mut app = test_app(Stage::PreparingPreview, window, 7);
+        let (id, mut rx) = app.shared.create_request();
+        app.active.as_mut().unwrap().id = id;
+        let _ = app.cancel_request(id);
+        assert!(app.active.is_none());
+        assert_eq!(futures::executor::block_on(&mut rx), Ok(Outcome::Cancelled));
     }
 
     /// REQ: FR-PORTAL-003, FR-PORTAL-013 — custom messages convert into
