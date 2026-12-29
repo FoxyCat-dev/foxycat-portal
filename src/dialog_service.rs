@@ -10,14 +10,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use foxycat_ui::iced::futures::channel::mpsc::{self, UnboundedSender};
 use futures::channel::oneshot;
-use tracing::{error, warn};
+use tracing::warn;
 use zbus::zvariant::OwnedValue;
 
 use crate::access::AccessDialogSpec;
 use crate::config::PortalConfig;
 use crate::file_chooser::{FileChooserMode, FileChooserOptions};
+use crate::portal_ui::PortalUiRuntime;
 use crate::state::StateStore;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -72,16 +72,12 @@ pub enum DialogCommand {
     Cancel(u64),
 }
 
-struct DialogUiState {
-    tx: Option<UnboundedSender<DialogCommand>>,
-}
-
 pub struct DialogCoordinator {
     config: PortalConfig,
     state_store: Arc<StateStore>,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, oneshot::Sender<DialogResult>>>,
-    ui: Mutex<DialogUiState>,
+    ui_runtime: Mutex<Option<Arc<PortalUiRuntime>>>,
 }
 
 impl DialogCoordinator {
@@ -91,8 +87,15 @@ impl DialogCoordinator {
             state_store,
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
-            ui: Mutex::new(DialogUiState { tx: None }),
+            ui_runtime: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn set_ui_runtime(&self, runtime: Arc<PortalUiRuntime>) {
+        *self
+            .ui_runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(runtime);
     }
 
     pub fn config(&self) -> &PortalConfig {
@@ -107,8 +110,12 @@ impl DialogCoordinator {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_ui(&self) -> MutexGuard<'_, DialogUiState> {
-        self.ui.lock().unwrap_or_else(PoisonError::into_inner)
+    fn ui_runtime(&self) -> Result<Arc<PortalUiRuntime>, String> {
+        self.ui_runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| "portal UI runtime is not configured".to_owned())
     }
 
     pub fn create_request(&self) -> (u64, oneshot::Receiver<DialogResult>) {
@@ -138,16 +145,13 @@ impl DialogCoordinator {
         let removed = self.lock_pending().remove(&id);
         if let Some(tx) = removed {
             let _ = tx.send(DialogResult::cancelled());
-            let ui = self.lock_ui();
-            if let Some(sender) = &ui.tx
-                && !sender.is_closed()
-            {
-                let _ = sender.unbounded_send(DialogCommand::Cancel(id));
+            if let Ok(runtime) = self.ui_runtime() {
+                runtime.send_dialog(DialogCommand::Cancel(id));
             }
         }
     }
 
-    fn fail_all_pending(&self, message: &str) {
+    pub(crate) fn fail_all_pending(&self, message: &str) {
         let entries: Vec<oneshot::Sender<DialogResult>> =
             self.lock_pending().drain().map(|(_, tx)| tx).collect();
         for tx in entries {
@@ -156,62 +160,13 @@ impl DialogCoordinator {
         warn!(diagnostic = message, "dialog runtime unavailable");
     }
 
-    fn ensure_ui_runtime(self: &Arc<Self>) -> Result<UnboundedSender<DialogCommand>, String> {
-        let wayland_display = std::env::var_os("WAYLAND_DISPLAY");
-        let wayland_socket = std::env::var_os("WAYLAND_SOCKET");
-        let has_wayland = wayland_display.is_some_and(|value| !value.is_empty())
-            || wayland_socket.is_some_and(|value| !value.is_empty());
-        if !has_wayland {
-            return Err(
-                "Wayland display is unavailable (WAYLAND_DISPLAY/WAYLAND_SOCKET not set)"
-                    .to_owned(),
-            );
-        }
-
-        let mut ui = self.lock_ui();
-        if let Some(tx) = &ui.tx
-            && !tx.is_closed()
-        {
-            return Ok(tx.clone());
-        }
-
-        let (tx, rx) = mpsc::unbounded();
-        let coordinator = Arc::clone(self);
-        let coordinator_for_exit = Arc::clone(self);
-        let spawn_result = std::thread::Builder::new()
-            .name("foxycat-portal-dialogs".to_owned())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::dialog_ui::run_dialogs(coordinator, rx)
-                }));
-                match result {
-                    Ok(Ok(())) => warn!("portal dialog UI runtime stopped"),
-                    Ok(Err(message)) => error!(%message, "portal dialog UI runtime failed"),
-                    Err(_) => error!("portal dialog UI runtime panicked"),
-                }
-                coordinator_for_exit.fail_all_pending("Wayland dialog runtime is unavailable");
-            });
-        match spawn_result {
-            Ok(_handle) => {
-                ui.tx = Some(tx.clone());
-                Ok(tx)
-            }
-            Err(error) => Err(format!("failed to spawn dialog UI thread: {error}")),
-        }
-    }
-
     pub fn open_file_chooser(self: &Arc<Self>, task: FileChooserTask) -> Result<(), String> {
-        let sender = self.ensure_ui_runtime()?;
-        sender
-            .unbounded_send(DialogCommand::FileChooser(task))
-            .map_err(|_| "dialog UI channel is closed".to_owned())
+        self.ui_runtime()?
+            .open_dialog(DialogCommand::FileChooser(task))
     }
 
     pub fn open_access(self: &Arc<Self>, task: AccessTask) -> Result<(), String> {
-        let sender = self.ensure_ui_runtime()?;
-        sender
-            .unbounded_send(DialogCommand::Access(task))
-            .map_err(|_| "dialog UI channel is closed".to_owned())
+        self.ui_runtime()?.open_dialog(DialogCommand::Access(task))
     }
 }
 

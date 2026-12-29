@@ -23,13 +23,11 @@ use foxycat_ui::iced::widget::{
     Space, column, container, image as image_widget, mouse_area, row, stack, text,
 };
 use foxycat_ui::iced::{
-    self, Alignment, Border, Color, ContentFit, Element, Length, Point, Subscription, Task, Theme,
-    mouse,
+    self, Alignment, Border, ContentFit, Element, Length, Point, Subscription, Task, Theme, mouse,
 };
 use foxycat_ui::shell::{
-    ExWlSettings, ExWlShellCustomAction, ExWlShellCustomActionWithId, KeyboardInteractivity,
-    LayerShellSettings, NewLayerShellSettings, ShellEvent, ShellReceiver, StartMode, channel,
-    daemon,
+    ExWlShellCustomAction, ExWlShellCustomActionWithId, KeyboardInteractivity,
+    NewLayerShellSettings, ShellEvent, ShellReceiver,
 };
 use foxycat_ui::theme::Theme as FoxyTheme;
 use foxycat_ui::{components, icons, style, surfaces};
@@ -116,7 +114,7 @@ impl OutputSnapshot {
 }
 
 #[derive(Debug, Clone)]
-enum Message {
+pub(crate) enum Message {
     NewLayerShell {
         settings: NewLayerShellSettings,
         id: iced::window::Id,
@@ -241,7 +239,7 @@ struct ActiveRequest {
     cancelled: bool,
 }
 
-struct OverlayApp {
+pub(crate) struct OverlayApp {
     shared: Arc<ServiceShared>,
     shell_events: ShellReceiver,
     tokens: FoxyTheme,
@@ -260,7 +258,11 @@ struct OverlayApp {
 }
 
 impl OverlayApp {
-    fn subscription(&self) -> Subscription<Message> {
+    pub(crate) fn iced_theme(&self) -> Theme {
+        self.iced_theme.clone()
+    }
+
+    pub(crate) fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
             self.shell_events.listen().map(Message::Shell),
             iced::window::close_events().map(Message::WindowClosed),
@@ -272,7 +274,7 @@ impl OverlayApp {
         ])
     }
 
-    fn update(&mut self, message: Message) -> Task<Message> {
+    pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::NewLayerShell { .. } => Task::none(),
             Message::UiCommand(command) => self.handle_ui_command(command),
@@ -896,7 +898,7 @@ impl OverlayApp {
         self.activate_next()
     }
 
-    fn view(&self, window: iced::window::Id) -> Element<'_, Message> {
+    pub(crate) fn view(&self, window: iced::window::Id) -> Element<'_, Message> {
         let Some(active) = self.active.as_ref() else {
             return empty_view();
         };
@@ -1182,15 +1184,16 @@ fn selection_block(tokens: &FoxyTheme, width: i32, height: i32) -> Element<'stat
         .into()
 }
 
-/// Runs the iced overlay daemon on the current thread. Called only from the
-/// lazily spawned UI thread in `service::ServiceShared`.
-pub fn run_ui(
+/// Builds the overlay UI state and subscriptions for the shared portal
+/// iced runtime. Called from `portal_ui` together with the dialog app so both
+/// surface kinds share the process-wide iced_exwlshell connection.
+pub(crate) fn boot_overlay(
     shared: Arc<ServiceShared>,
     ui_receiver: UnboundedReceiver<UiCommand>,
-) -> Result<(), String> {
-    let (shell_broadcast, shell_events) = channel();
-    let (capture_tx, capture_rx) = iced::futures::channel::mpsc::unbounded();
-    let (preview_tx, preview_rx) = iced::futures::channel::mpsc::unbounded();
+    shell_events: ShellReceiver,
+) -> (OverlayApp, Task<Message>) {
+    let (capture_tx, capture_rx) = iced::futures::channel::mpsc::unbounded::<CaptureResult>();
+    let (preview_tx, preview_rx) = iced::futures::channel::mpsc::unbounded::<PreviewResult>();
     let ui_slot = UiStateSlot(Arc::new(Mutex::new(Some(ui_receiver))));
     let capture_slot = CaptureStateSlot(Arc::new(Mutex::new(Some(capture_rx))));
     let preview_slot = PreviewStateSlot(Arc::new(Mutex::new(Some(preview_rx))));
@@ -1198,46 +1201,26 @@ pub fn run_ui(
     let iced_theme = style::iced_theme(&tokens);
     let strings = ScreenshotStrings::for_locale(current_locale());
 
-    let boot = move || {
-        let state = OverlayApp {
-            shared: Arc::clone(&shared),
-            shell_events: shell_events.clone(),
-            tokens: tokens.clone(),
-            iced_theme: iced_theme.clone(),
+    (
+        OverlayApp {
+            shared,
+            shell_events,
+            tokens,
+            iced_theme,
             strings,
             outputs: BTreeMap::new(),
             window_outputs: HashMap::new(),
             cursor_positions: HashMap::new(),
             active: None,
             queue: VecDeque::new(),
-            capture_tx: capture_tx.clone(),
-            preview_tx: preview_tx.clone(),
-            ui_slot: ui_slot.clone(),
-            capture_slot: capture_slot.clone(),
-            preview_slot: preview_slot.clone(),
-        };
-        (state, Task::none())
-    };
-
-    debug!("starting overlay UI runtime");
-    daemon(boot, "foxycat-portal", OverlayApp::update, OverlayApp::view)
-        .theme(|state: &OverlayApp, _: iced::window::Id| state.iced_theme.clone())
-        .style(|state: &OverlayApp, _: &Theme| iced::theme::Style {
-            background_color: Color::TRANSPARENT,
-            text_color: style::to_iced_color(state.tokens.colors.text),
-        })
-        .subscription(OverlayApp::subscription)
-        .wl_settings(ExWlSettings {
-            layer_settings: LayerShellSettings {
-                start_mode: StartMode::Background,
-                ..Default::default()
-            },
-            shell_broadcast,
-            keep_compositor_alive: true,
-            ..Default::default()
-        })
-        .run()
-        .map_err(|error| error.to_string())
+            capture_tx,
+            preview_tx,
+            ui_slot,
+            capture_slot,
+            preview_slot,
+        },
+        Task::none(),
+    )
 }
 
 #[cfg(test)]
@@ -1245,6 +1228,7 @@ mod tests {
     use super::*;
     use crate::config::PortalConfig;
     use crate::locale::ScreenshotStrings;
+    use foxycat_ui::shell::channel;
 
     fn test_app(stage: Stage, window: iced::window::Id, output_id: u32) -> OverlayApp {
         let shared = Arc::new(ServiceShared::new(PortalConfig::default()));

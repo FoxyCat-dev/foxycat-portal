@@ -23,6 +23,7 @@ pub mod locale;
 pub mod notification;
 pub mod open_uri;
 pub mod portal;
+pub(crate) mod portal_ui;
 pub mod screenshot;
 pub mod service;
 pub mod settings;
