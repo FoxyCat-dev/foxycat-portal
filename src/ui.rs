@@ -15,11 +15,12 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use components::ActionButtonOptions;
 use foxycat_ui::iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use foxycat_ui::iced::futures::{StreamExt, stream::BoxStream};
 use foxycat_ui::iced::keyboard::{Event as KeyboardEvent, Key, key::Named};
 use foxycat_ui::iced::widget::{
-    Space, button, column, container, image as image_widget, mouse_area, row, stack, text,
+    Space, column, container, image as image_widget, mouse_area, row, stack, text,
 };
 use foxycat_ui::iced::{
     self, Alignment, Border, Color, ContentFit, Element, Length, Point, Subscription, Task, Theme,
@@ -31,7 +32,7 @@ use foxycat_ui::shell::{
     daemon,
 };
 use foxycat_ui::theme::Theme as FoxyTheme;
-use foxycat_ui::{icons, style, surfaces};
+use foxycat_ui::{components, icons, style, surfaces};
 use tracing::debug;
 
 use crate::capture::{
@@ -1087,48 +1088,49 @@ impl OverlayApp {
             .size(tokens.typography.font_size_title)
             .font(style::ui_font(tokens));
 
-        let select_icon = icons::icon_from(tokens, |icons| &icons.search)
-            .width(18)
-            .height(18);
-        let select_content = row![select_icon, text(self.strings.select_area).size(body_size)]
-            .spacing(spacing.medium)
-            .align_y(Alignment::Center);
-        let select_tokens = tokens.clone();
-        let select_button = button(select_content)
-            .on_press(Message::SelectArea(window))
-            .padding([spacing.medium, spacing.large])
-            .width(Length::Fill)
-            .style(move |_, status| style::secondary_button(&select_tokens, status));
+        let action_padding = [spacing.medium, spacing.large];
+        let select_button = components::action_button(
+            tokens,
+            components::icon_label(
+                tokens,
+                icons::icon_handle(&tokens.icons.search),
+                18.0,
+                self.strings.select_area,
+            ),
+            Message::SelectArea(window),
+            ActionButtonOptions::secondary().padding(action_padding),
+        )
+        .width(Length::Fill);
 
-        let full_tokens = tokens.clone();
-        let full_button = button(text(self.strings.full_screen).size(body_size))
-            .on_press(Message::FullScreen(window))
-            .padding([spacing.medium, spacing.large])
-            .width(Length::Fill)
-            .style(move |_, status| style::primary_button(&full_tokens, status));
+        let full_button = components::action_button(
+            tokens,
+            text(self.strings.full_screen).size(body_size),
+            Message::FullScreen(window),
+            ActionButtonOptions::primary().padding(action_padding),
+        )
+        .width(Length::Fill);
 
-        let cancel_icon = icons::icon_from(tokens, |icons| &icons.close)
-            .width(18)
-            .height(18);
-        let cancel_content = row![cancel_icon, text(self.strings.cancel).size(body_size)]
-            .spacing(spacing.medium)
-            .align_y(Alignment::Center);
-        let cancel_tokens = tokens.clone();
-        let cancel_button = button(cancel_content)
-            .on_press(Message::CancelRequest(window))
-            .padding([spacing.medium, spacing.large])
-            .width(Length::Fill)
-            .style(move |_, status| style::secondary_button(&cancel_tokens, status));
+        let cancel_button = components::action_button(
+            tokens,
+            components::icon_label(
+                tokens,
+                icons::icon_handle(&tokens.icons.close),
+                18.0,
+                self.strings.cancel,
+            ),
+            Message::CancelRequest(window),
+            ActionButtonOptions::secondary().padding(action_padding),
+        )
+        .width(Length::Fill);
 
-        let surface_tokens = tokens.clone();
-        let card = container(
+        let card = components::card(
+            tokens,
             column![title, select_button, full_button, cancel_button]
                 .spacing(spacing.medium)
                 .width(Length::Fill),
         )
         .padding(spacing.large)
-        .width(Length::Fixed(340.0))
-        .style(move |_| style::surface(&surface_tokens));
+        .width(Length::Fixed(340.0));
 
         let card_layer = container(card)
             .width(Length::Fill)
