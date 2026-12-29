@@ -22,6 +22,7 @@ use crate::dialog_portal::{AccessPortal, FileChooserPortal};
 use crate::dialog_service::DialogCoordinator;
 use crate::notification::NotificationPortal;
 use crate::open_uri::OpenUriPortal;
+use crate::portal_ui::PortalUiRuntime;
 use crate::service::{Outcome, ServiceShared};
 use crate::settings::SettingsPortal;
 use crate::state::StateStore;
@@ -282,6 +283,12 @@ pub async fn run_session_service() -> Result<(), String> {
     let shared = Arc::new(ServiceShared::new(config.clone()));
     let state_store = Arc::new(StateStore::from_env());
     let dialog_coordinator = DialogCoordinator::new(config, state_store);
+    let ui_runtime = Arc::new(PortalUiRuntime::new(
+        Arc::downgrade(&shared),
+        Arc::downgrade(&dialog_coordinator),
+    ));
+    shared.set_ui_runtime(Arc::clone(&ui_runtime));
+    dialog_coordinator.set_ui_runtime(ui_runtime);
     let connection = Builder::session()
         .map_err(|error| format!("failed to open session bus builder: {error}"))?
         .name(SERVICE_NAME)

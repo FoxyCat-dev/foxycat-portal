@@ -28,8 +28,7 @@ use foxycat_ui::iced::{
     self, Alignment, Background, Border, Element, Length, Subscription, Task, Theme,
 };
 use foxycat_ui::shell::{
-    ExWlSettings, ExWlShellCustomAction, ExWlShellCustomActionWithId, IcedXdgWindowSettings,
-    LayerShellSettings, PixelSize, StartMode, channel, daemon,
+    ExWlShellCustomAction, ExWlShellCustomActionWithId, IcedXdgWindowSettings, PixelSize,
 };
 use foxycat_ui::theme::Theme as FoxyTheme;
 use foxycat_ui::{components, icons, style};
@@ -59,7 +58,7 @@ impl Hash for CommandSlot {
 }
 
 #[derive(Debug, Clone)]
-struct ListingResult {
+pub(crate) struct ListingResult {
     window: iced::window::Id,
     generation: u64,
     path: PathBuf,
@@ -113,7 +112,7 @@ enum FileFocus {
 }
 
 #[derive(Debug, Clone)]
-enum Message {
+pub(crate) enum Message {
     NewXdgWindow {
         settings: IcedXdgWindowSettings,
         id: iced::window::Id,
@@ -292,7 +291,7 @@ impl DialogWindow {
     }
 }
 
-struct DialogApp {
+pub(crate) struct DialogApp {
     coordinator: Arc<DialogCoordinator>,
     tokens: FoxyTheme,
     iced_theme: Theme,
@@ -358,7 +357,22 @@ fn listing_stream(slot: &ListingSlot) -> BoxStream<'static, Message> {
 }
 
 impl DialogApp {
-    fn subscription(&self) -> Subscription<Message> {
+    pub(crate) fn owns_window(&self, window: iced::window::Id) -> bool {
+        self.windows.contains_key(&window)
+    }
+
+    pub(crate) fn iced_theme(&self) -> Theme {
+        self.iced_theme.clone()
+    }
+
+    pub(crate) fn iced_style(&self) -> iced::theme::Style {
+        iced::theme::Style {
+            background_color: style::to_iced_color(self.tokens.colors.background),
+            text_color: style::to_iced_color(self.tokens.colors.text),
+        }
+    }
+
+    pub(crate) fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
             iced::window::close_events().map(Message::WindowClosed),
             iced::window::close_requests().map(Message::CloseRequested),
@@ -368,7 +382,7 @@ impl DialogApp {
         ])
     }
 
-    fn window_title(&self, window: iced::window::Id) -> Option<String> {
+    pub(crate) fn window_title(&self, window: iced::window::Id) -> Option<String> {
         self.windows.get(&window).map(|state| match state {
             DialogWindow::File(ui) => ui.title.clone(),
             DialogWindow::Access(ui) => ui.title.clone(),
@@ -661,7 +675,7 @@ impl From<AccessTask> for OpenTask {
 }
 
 impl DialogApp {
-    fn update(&mut self, message: Message) -> Task<Message> {
+    pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::NewXdgWindow { .. } => Task::none(),
             Message::Command(command) => self.handle_command(command),
@@ -1018,7 +1032,7 @@ impl DialogApp {
         }
     }
 
-    fn view(&self, window: iced::window::Id) -> Element<'_, Message> {
+    pub(crate) fn view(&self, window: iced::window::Id) -> Element<'_, Message> {
         match self.windows.get(&window) {
             Some(DialogWindow::File(ui)) => self.view_file(window, ui),
             Some(DialogWindow::Access(ui)) => self.view_access(window, ui),
@@ -1818,13 +1832,14 @@ fn format_modified(modified: SystemTime, locale: Locale) -> String {
     }
 }
 
-/// Runs the iced dialog daemon on the current thread.
-pub fn run_dialogs(
+/// Builds the dialog UI state and subscriptions for the shared portal iced
+/// runtime (`portal_ui`).
+pub(crate) fn boot_dialog(
     coordinator: Arc<DialogCoordinator>,
     command_receiver: UnboundedReceiver<DialogCommand>,
-) -> Result<(), String> {
-    let (shell_broadcast, _shell_events) = channel();
-    let (listing_tx, listing_rx) = iced::futures::channel::mpsc::unbounded();
+) -> (DialogApp, Task<Message>) {
+    let (listing_tx, listing_rx) =
+        iced::futures::channel::mpsc::unbounded::<ListingChannelResult>();
     let command_slot = CommandSlot(Arc::new(Mutex::new(Some(command_receiver))));
     let listing_slot = ListingSlot(Arc::new(Mutex::new(Some(listing_rx))));
     let tokens = FoxyTheme::default();
@@ -1833,42 +1848,21 @@ pub fn run_dialogs(
     let strings = DialogStrings::for_locale(locale);
     let places = resolve_places(|key| std::env::var_os(key));
 
-    let boot = move || {
-        let state = DialogApp {
-            coordinator: Arc::clone(&coordinator),
-            tokens: tokens.clone(),
-            iced_theme: iced_theme.clone(),
+    (
+        DialogApp {
+            coordinator,
+            tokens,
+            iced_theme,
             locale,
             strings,
             windows: HashMap::new(),
             requests: HashMap::new(),
-            listing_tx: listing_tx.clone(),
-            command_slot: command_slot.clone(),
-            listing_slot: listing_slot.clone(),
+            listing_tx,
+            command_slot,
+            listing_slot,
             modifiers: Modifiers::default(),
-            places: places.clone(),
-        };
-        (state, Task::none())
-    };
-
-    debug!("starting dialog UI runtime");
-    daemon(boot, "foxycat-portal", DialogApp::update, DialogApp::view)
-        .title(|state: &DialogApp, window| state.window_title(window))
-        .theme(|state: &DialogApp, _: iced::window::Id| state.iced_theme.clone())
-        .style(|state: &DialogApp, _: &Theme| iced::theme::Style {
-            background_color: style::to_iced_color(state.tokens.colors.background),
-            text_color: style::to_iced_color(state.tokens.colors.text),
-        })
-        .subscription(DialogApp::subscription)
-        .wl_settings(ExWlSettings {
-            layer_settings: LayerShellSettings {
-                start_mode: StartMode::Background,
-                ..Default::default()
-            },
-            shell_broadcast,
-            keep_compositor_alive: true,
-            ..Default::default()
-        })
-        .run()
-        .map_err(|error| error.to_string())
+            places,
+        },
+        Task::none(),
+    )
 }

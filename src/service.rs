@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use futures::channel::{mpsc, oneshot};
-use tracing::{error, warn};
+use futures::channel::oneshot;
 
 use crate::config::PortalConfig;
+use crate::portal_ui::PortalUiRuntime;
 
 /// Portal request completion outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,18 +33,13 @@ struct PendingEntry {
     tx: Option<oneshot::Sender<Outcome>>,
 }
 
-#[derive(Default)]
-struct UiManager {
-    tx: Option<mpsc::UnboundedSender<UiCommand>>,
-}
-
 /// Shared state used by the D-Bus service, Request.Close handlers, the overlay
 /// UI runtime and background capture workers.
 pub struct ServiceShared {
     config: PortalConfig,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, PendingEntry>>,
-    ui: Mutex<UiManager>,
+    ui_runtime: Mutex<Option<Arc<PortalUiRuntime>>>,
 }
 
 impl ServiceShared {
@@ -53,8 +48,15 @@ impl ServiceShared {
             config,
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
-            ui: Mutex::new(UiManager::default()),
+            ui_runtime: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn set_ui_runtime(&self, runtime: Arc<PortalUiRuntime>) {
+        *self
+            .ui_runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(runtime);
     }
 
     pub fn config(&self) -> &PortalConfig {
@@ -65,8 +67,12 @@ impl ServiceShared {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_ui(&self) -> MutexGuard<'_, UiManager> {
-        self.ui.lock().unwrap_or_else(PoisonError::into_inner)
+    fn ui_runtime(&self) -> Result<Arc<PortalUiRuntime>, String> {
+        self.ui_runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| "portal UI runtime is not configured".to_owned())
     }
 
     /// Registers a new pending screenshot request and returns its id and
@@ -116,7 +122,7 @@ impl ServiceShared {
         self.send_ui(UiCommand::Cancel(id));
     }
 
-    fn fail_all_pending(&self, message: &str) {
+    pub(crate) fn fail_all_pending(&self, message: &str) {
         let entries: Vec<PendingEntry> = self
             .lock_pending()
             .drain()
@@ -130,67 +136,18 @@ impl ServiceShared {
     }
 
     fn send_ui(&self, command: UiCommand) {
-        let ui = self.lock_ui();
-        if let Some(tx) = &ui.tx
-            && !tx.is_closed()
-        {
-            let _ = tx.unbounded_send(command);
+        if let Ok(runtime) = self.ui_runtime() {
+            runtime.send_overlay(command);
         }
     }
 
-    /// Lazily starts the iced overlay runtime thread and enqueues a request.
+    /// Lazily starts the shared portal UI runtime and enqueues an overlay
+    /// request.
     ///
     /// Returns a diagnostic when the Wayland display is unavailable or the UI
     /// thread cannot be started; callers map this to portal response code 2.
     pub fn open_ui_request(self: &Arc<Self>, id: u64) -> Result<(), String> {
-        let sender = self.ensure_ui_runtime()?;
-        sender
-            .unbounded_send(UiCommand::Open(id))
-            .map_err(|_| "overlay UI channel is closed".to_owned())
-    }
-
-    fn ensure_ui_runtime(self: &Arc<Self>) -> Result<mpsc::UnboundedSender<UiCommand>, String> {
-        let wayland_display = std::env::var_os("WAYLAND_DISPLAY");
-        let wayland_socket = std::env::var_os("WAYLAND_SOCKET");
-        let has_wayland = wayland_display.is_some_and(|value| !value.is_empty())
-            || wayland_socket.is_some_and(|value| !value.is_empty());
-        if !has_wayland {
-            return Err(
-                "Wayland display is unavailable (WAYLAND_DISPLAY/WAYLAND_SOCKET not set)"
-                    .to_owned(),
-            );
-        }
-
-        let mut ui = self.lock_ui();
-        if let Some(tx) = &ui.tx
-            && !tx.is_closed()
-        {
-            return Ok(tx.clone());
-        }
-
-        let (tx, rx) = mpsc::unbounded();
-        let shared_for_thread = Arc::clone(self);
-        let shared_for_exit = Arc::clone(self);
-        let spawn_result = std::thread::Builder::new()
-            .name("foxycat-portal-ui".to_owned())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::ui::run_ui(Arc::clone(&shared_for_thread), rx)
-                }));
-                match result {
-                    Ok(Ok(())) => warn!("portal overlay UI runtime stopped"),
-                    Ok(Err(message)) => error!(%message, "portal overlay UI runtime failed"),
-                    Err(_) => error!("portal overlay UI runtime panicked"),
-                }
-                shared_for_exit.fail_all_pending("Wayland overlay runtime is unavailable");
-            });
-        match spawn_result {
-            Ok(_handle) => {
-                ui.tx = Some(tx.clone());
-                Ok(tx)
-            }
-            Err(error) => Err(format!("failed to spawn overlay UI thread: {error}")),
-        }
+        self.ui_runtime()?.open_overlay(id)
     }
 }
 
