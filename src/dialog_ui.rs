@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use components::ActionButtonOptions;
 use foxycat_ui::iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use foxycat_ui::iced::futures::{StreamExt, stream::BoxStream};
 use foxycat_ui::iced::keyboard::{Event as KeyboardEvent, Key, Modifiers, key::Named};
@@ -21,7 +22,7 @@ use foxycat_ui::iced::widget::operation;
 use foxycat_ui::iced::widget::scrollable::AbsoluteOffset;
 use foxycat_ui::iced::widget::{
     Space, button, checkbox, column, container, pick_list as pick_list_widget, row, scrollable,
-    text, text_input,
+    text,
 };
 use foxycat_ui::iced::{
     self, Alignment, Background, Border, Element, Length, Subscription, Task, Theme,
@@ -31,7 +32,7 @@ use foxycat_ui::shell::{
     LayerShellSettings, PixelSize, StartMode, channel, daemon,
 };
 use foxycat_ui::theme::Theme as FoxyTheme;
-use foxycat_ui::{icons, style};
+use foxycat_ui::{components, icons, style};
 use tracing::{debug, warn};
 
 use crate::access::{AccessDialogModel, access_result};
@@ -1039,23 +1040,25 @@ impl DialogApp {
                 .unwrap_or_default();
             let replace_focused = ui.focus == FileFocus::Accept;
             let cancel_focused = ui.focus == FileFocus::Cancel;
-            let tokens_cancel = tokens.clone();
-            let cancel_button = button(text(strings.cancel).size(tokens.typography.font_size_body))
-                .on_press(Message::FileReplaceCancel { window })
-                .padding([tokens.spacing.medium, tokens.spacing.large])
-                .style(move |_, status| {
-                    secondary_button_style(&tokens_cancel, status, cancel_focused)
-                });
-            let tokens_replace = tokens.clone();
-            let replace_button =
-                button(text(strings.replace).size(tokens.typography.font_size_body))
-                    .on_press(Message::FileReplaceConfirm { window })
-                    .padding([tokens.spacing.medium, tokens.spacing.large])
-                    .style(move |_, status| {
-                        primary_button_style(&tokens_replace, status, replace_focused)
-                    });
-            let card_tokens = tokens.clone();
-            let card = container(
+            let action_padding = [tokens.spacing.medium, tokens.spacing.large];
+            let cancel_button = components::action_button(
+                tokens,
+                text(strings.cancel).size(tokens.typography.font_size_body),
+                Message::FileReplaceCancel { window },
+                ActionButtonOptions::secondary()
+                    .focused(cancel_focused)
+                    .padding(action_padding),
+            );
+            let replace_button = components::action_button(
+                tokens,
+                text(strings.replace).size(tokens.typography.font_size_body),
+                Message::FileReplaceConfirm { window },
+                ActionButtonOptions::primary()
+                    .focused(replace_focused)
+                    .padding(action_padding),
+            );
+            let card = components::card(
+                tokens,
                 column![
                     text(strings.replace_title)
                         .size(tokens.typography.font_size_large)
@@ -1071,9 +1074,7 @@ impl DialogApp {
                 .spacing(tokens.spacing.large)
                 .width(Length::Fill),
             )
-            .padding(tokens.spacing.xl)
-            .width(Length::Fixed(420.0))
-            .style(move |_| style::surface(&card_tokens));
+            .width(Length::Fixed(420.0));
             return container(card)
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -1089,21 +1090,19 @@ impl DialogApp {
         let model = &ui.model;
         let editing_focused = ui.focus == FileFocus::Location;
         let location_row: Element<'_, Message> = if model.location_editing {
-            let tokens_input = tokens.clone();
-            let input = text_input(strings.location_placeholder, &model.location_text)
-                .id(ui.location_input_id.clone())
-                .on_input(move |text| Message::FileLocationEdited { window, text })
-                .on_submit(Message::FileLocationSubmitted { window })
-                .padding(8)
-                .style(move |_, status| style::text_input(&tokens_input, status));
-            let tokens_cancel = tokens.clone();
-            let edit_button =
-                button(text(strings.location).size(tokens.typography.font_size_small))
-                    .on_press(Message::FileLocationToggle { window })
-                    .padding([4, 8])
-                    .style(move |_, status| {
-                        secondary_button_style(&tokens_cancel, status, editing_focused)
-                    });
+            let input =
+                components::text_input(tokens, strings.location_placeholder, &model.location_text)
+                    .id(ui.location_input_id.clone())
+                    .on_input(move |text| Message::FileLocationEdited { window, text })
+                    .on_submit(Message::FileLocationSubmitted { window });
+            let edit_button = components::action_button(
+                tokens,
+                text(strings.location).size(tokens.typography.font_size_small),
+                Message::FileLocationToggle { window },
+                ActionButtonOptions::secondary()
+                    .focused(editing_focused)
+                    .padding([4.0, 8.0]),
+            );
             row![input, edit_button]
                 .spacing(tokens.spacing.small)
                 .align_y(Alignment::Center)
@@ -1134,12 +1133,12 @@ impl DialogApp {
                         .into(),
                 );
             }
-            let tokens_edit = tokens.clone();
-            let edit_button =
-                button(text(strings.location).size(tokens.typography.font_size_small))
-                    .on_press(Message::FileLocationToggle { window })
-                    .padding([4, 8])
-                    .style(move |_, status| secondary_button_style(&tokens_edit, status, false));
+            let edit_button = components::action_button(
+                tokens,
+                text(strings.location).size(tokens.typography.font_size_small),
+                Message::FileLocationToggle { window },
+                ActionButtonOptions::secondary().padding([4.0, 8.0]),
+            );
             let row_items = row(breadcrumb).spacing(2).align_y(Alignment::Center);
             row![row_items, Space::new().width(Length::Fill), edit_button]
                 .spacing(tokens.spacing.small)
@@ -1147,29 +1146,29 @@ impl DialogApp {
                 .into()
         };
 
-        let up_button = button(text("\u{2191}").size(tokens.typography.font_size_body))
-            .on_press_maybe(
-                model
-                    .navigate_parent()
-                    .map(|_| Message::FileNavigateUp { window }),
-            )
-            .padding([4, 10])
-            .style({
-                let tokens = tokens.clone();
-                move |_, status| secondary_button_style(&tokens, status, false)
-            });
+        let navigate_parent = model.navigate_parent();
+        let up_button = components::action_button(
+            tokens,
+            text("\u{2191}").size(tokens.typography.font_size_body),
+            Message::FileNavigateUp { window },
+            ActionButtonOptions::secondary().padding([4.0, 10.0]),
+        )
+        .on_press_maybe(navigate_parent.map(|_| Message::FileNavigateUp { window }));
         let home_path = self
             .places
             .iter()
             .find(|place| place.kind == PlaceKind::Home)
             .map(|place| place.path.clone());
-        let home_button = button(text(strings.home).size(tokens.typography.font_size_small))
-            .on_press_maybe(home_path.map(|path| Message::FileNavigate { window, path }))
-            .padding([4, 10])
-            .style({
-                let tokens = tokens.clone();
-                move |_, status| secondary_button_style(&tokens, status, false)
-            });
+        let home_button = components::action_button(
+            tokens,
+            text(strings.home).size(tokens.typography.font_size_small),
+            Message::FileNavigate {
+                window,
+                path: home_path.clone().unwrap_or_default(),
+            },
+            ActionButtonOptions::secondary().padding([4.0, 10.0]),
+        )
+        .on_press_maybe(home_path.map(|path| Message::FileNavigate { window, path }));
         let hidden_checkbox = checkbox(model.show_hidden)
             .label(strings.show_hidden)
             .on_toggle(move |show_hidden| Message::FileHiddenToggled {
@@ -1226,38 +1225,32 @@ impl DialogApp {
         for place in &self.places {
             let selected = place.path == model.current_dir;
             let label = place.kind.label(&strings);
-            let tokens_btn = tokens.clone();
-            let icon = icons::icon_from(tokens, |icons| &icons.files)
-                .width(16)
-                .height(16);
             sidebar_items.push(
-                button(
-                    row![icon, text(label).size(tokens.typography.font_size_body)]
-                        .spacing(tokens.spacing.medium)
-                        .align_y(Alignment::Center),
+                components::icon_menu_row(
+                    tokens,
+                    icons::icon_handle(&tokens.icons.files),
+                    16.0,
+                    label.to_owned(),
+                    None,
+                    selected,
+                    Message::FilePlace {
+                        window,
+                        path: place.path.clone(),
+                    },
                 )
-                .on_press(Message::FilePlace {
-                    window,
-                    path: place.path.clone(),
-                })
-                .padding([6, 8])
                 .width(Length::Fill)
-                .style(move |_, status| row_button_style(&tokens_btn, status, selected, false))
                 .into(),
             );
         }
-        let sidebar = container(
+        let sidebar = components::card(
+            tokens,
             scrollable(column(sidebar_items).spacing(2))
                 .height(Length::Fill)
                 .width(Length::Fill),
         )
         .width(Length::Fixed(176.0))
         .height(Length::Fill)
-        .padding(tokens.spacing.small)
-        .style({
-            let tokens = tokens.clone();
-            move |_| style::surface(&tokens)
-        });
+        .padding(tokens.spacing.small);
 
         let list_header = row![
             text(strings.name_column)
@@ -1404,14 +1397,13 @@ impl DialogApp {
             }
         };
 
-        let list_panel = container(column![list_header, list_body].spacing(tokens.spacing.small))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(tokens.spacing.small)
-            .style({
-                let tokens = tokens.clone();
-                move |_| style::surface(&tokens)
-            });
+        let list_panel = components::card(
+            tokens,
+            column![list_header, list_body].spacing(tokens.spacing.small),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(tokens.spacing.small);
 
         let main_area = row![sidebar, list_panel]
             .spacing(tokens.spacing.medium)
@@ -1422,14 +1414,11 @@ impl DialogApp {
             let label = text(strings.filename)
                 .size(tokens.typography.font_size_small)
                 .width(Length::Fixed(90.0));
-            let tokens_input = tokens.clone();
-            let input = text_input(strings.filename_placeholder, &model.filename)
-                .id(ui.filename_input_id.clone())
-                .on_input(move |text| Message::FileFilenameEdited { window, text })
-                .on_submit(Message::FileConfirm { window })
-                .padding(8)
-                .width(Length::Fill)
-                .style(move |_, status| style::text_input(&tokens_input, status));
+            let input =
+                components::text_input(tokens, strings.filename_placeholder, &model.filename)
+                    .id(ui.filename_input_id.clone())
+                    .on_input(move |text| Message::FileFilenameEdited { window, text })
+                    .on_submit(Message::FileConfirm { window });
             bottom_controls.push(
                 row![label, input]
                     .spacing(tokens.spacing.small)
@@ -1472,11 +1461,15 @@ impl DialogApp {
         };
         let accept_focused = ui.focus == FileFocus::Accept;
         let cancel_focused = ui.focus == FileFocus::Cancel;
-        let tokens_cancel = tokens.clone();
-        let cancel_button = button(text(strings.cancel).size(tokens.typography.font_size_body))
-            .on_press(Message::FileCancel { window })
-            .padding([tokens.spacing.medium, tokens.spacing.large])
-            .style(move |_, status| secondary_button_style(&tokens_cancel, status, cancel_focused));
+        let action_padding = [tokens.spacing.medium, tokens.spacing.large];
+        let cancel_button = components::action_button(
+            tokens,
+            text(strings.cancel).size(tokens.typography.font_size_body),
+            Message::FileCancel { window },
+            ActionButtonOptions::secondary()
+                .focused(cancel_focused)
+                .padding(action_padding),
+        );
         let accept_label = model.options.accept_label.clone().unwrap_or_else(|| {
             match model.mode {
                 FileChooserMode::Open if model.options.directory => strings.select_action,
@@ -1489,11 +1482,15 @@ impl DialogApp {
             FileChooserMode::Open => model.options.directory || !model.selected.is_empty(),
             FileChooserMode::Save => !model.filename.is_empty(),
         };
-        let tokens_accept = tokens.clone();
-        let accept_button = button(text(accept_label).size(tokens.typography.font_size_body))
-            .on_press_maybe(accept_enabled.then_some(Message::FileConfirm { window }))
-            .padding([tokens.spacing.medium, tokens.spacing.large])
-            .style(move |_, status| primary_button_style(&tokens_accept, status, accept_focused));
+        let accept_button = components::action_button(
+            tokens,
+            text(accept_label).size(tokens.typography.font_size_body),
+            Message::FileConfirm { window },
+            ActionButtonOptions::primary()
+                .focused(accept_focused)
+                .padding(action_padding),
+        )
+        .on_press_maybe(accept_enabled.then_some(Message::FileConfirm { window }));
         let actions = row![
             text(summary)
                 .size(tokens.typography.font_size_small)
@@ -1568,13 +1565,9 @@ impl DialogApp {
                 .size(tokens.typography.font_size_body)
                 .font(style::ui_font(tokens));
             content.push(
-                container(scrollable(body_text).height(Length::Fixed(190.0)))
+                components::card(tokens, scrollable(body_text).height(Length::Fixed(190.0)))
                     .width(Length::Fill)
                     .padding(tokens.spacing.small)
-                    .style({
-                        let tokens = tokens.clone();
-                        move |_| style::surface(&tokens)
-                    })
                     .into(),
             );
         }
@@ -1589,35 +1582,38 @@ impl DialogApp {
                 index,
             ));
         }
-        let tokens_deny = tokens.clone();
+        let action_padding = [tokens.spacing.medium, tokens.spacing.large];
         let deny_label = model.deny_label.clone();
-        let deny_button = button(text(deny_label).size(tokens.typography.font_size_body))
-            .on_press(Message::AccessDeny { window })
-            .padding([tokens.spacing.medium, tokens.spacing.large])
-            .style(move |_, status| {
-                secondary_button_style(&tokens_deny, status, !model.focus_grant)
-            });
-        let tokens_grant = tokens.clone();
+        let deny_button = components::action_button(
+            tokens,
+            text(deny_label).size(tokens.typography.font_size_body),
+            Message::AccessDeny { window },
+            ActionButtonOptions::secondary()
+                .focused(!model.focus_grant)
+                .padding(action_padding),
+        );
         let grant_label = model.grant_label.clone();
-        let grant_button = button(text(grant_label).size(tokens.typography.font_size_body))
-            .on_press(Message::AccessGrant { window })
-            .padding([tokens.spacing.medium, tokens.spacing.large])
-            .style(move |_, status| primary_button_style(&tokens_grant, status, model.focus_grant));
+        let grant_button = components::action_button(
+            tokens,
+            text(grant_label).size(tokens.typography.font_size_body),
+            Message::AccessGrant { window },
+            ActionButtonOptions::primary()
+                .focused(model.focus_grant)
+                .padding(action_padding),
+        );
         content.push(
             row![Space::new().width(Length::Fill), deny_button, grant_button]
                 .spacing(tokens.spacing.medium)
                 .align_y(Alignment::Center)
                 .into(),
         );
-        let card_tokens = tokens.clone();
-        let card = container(
+        let card = components::card(
+            tokens,
             column(content)
                 .spacing(tokens.spacing.medium)
                 .width(Length::Fill),
         )
-        .padding(tokens.spacing.xl)
-        .width(Length::Fixed(500.0))
-        .style(move |_| style::surface(&card_tokens));
+        .width(Length::Fixed(500.0));
         container(card)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1701,38 +1697,6 @@ fn empty_page(tokens: &FoxyTheme) -> Element<'_, Message> {
         .height(Length::Fill)
         .style(move |_| style::background(&tokens))
         .into()
-}
-
-fn primary_button_style(
-    tokens: &FoxyTheme,
-    status: iced::widget::button::Status,
-    focused: bool,
-) -> iced::widget::button::Style {
-    let mut base = style::primary_button(tokens, status);
-    if focused {
-        base.border = Border {
-            color: style::to_iced_color(tokens.colors.focus_ring),
-            width: 2.0,
-            radius: tokens.radii.small.into(),
-        };
-    }
-    base
-}
-
-fn secondary_button_style(
-    tokens: &FoxyTheme,
-    status: iced::widget::button::Status,
-    focused: bool,
-) -> iced::widget::button::Style {
-    let mut base = style::secondary_button(tokens, status);
-    if focused {
-        base.border = Border {
-            color: style::to_iced_color(tokens.colors.focus_ring),
-            width: 2.0,
-            radius: tokens.radii.small.into(),
-        };
-    }
-    base
 }
 
 fn row_button_style(
